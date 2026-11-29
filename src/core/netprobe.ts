@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { run } from "./exec.ts";
 import type { BridgeHealth, CdpInfo, TcpListener } from "./types.ts";
 
@@ -5,13 +6,20 @@ import type { BridgeHealth, CdpInfo, TcpListener } from "./types.ts";
  * 解析 `netstat -ano` 输出，挑出端口区间内的 LISTENING 行。
  * 兼容 IPv4 与 IPv6（`[::]:49620`）两种地址写法。
  */
-export function parseNetstat(text: string, portFirst: number, portLast: number): TcpListener[] {
+export function parseNetstat(
+  text: string,
+  portFirst: number,
+  portLast: number,
+  localHost?: string,
+): TcpListener[] {
   const found: TcpListener[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const match = /^\s*TCP\s+\S*:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line);
+    const match = /^\s*TCP\s+(\S*):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line);
     if (!match) continue;
-    const port = Number.parseInt(match[1] ?? "", 10);
-    const pid = Number.parseInt(match[2] ?? "", 10);
+    const address = match[1];
+    if (localHost && address !== localHost && address !== "0.0.0.0") continue;
+    const port = Number.parseInt(match[2], 10);
+    const pid = Number.parseInt(match[3], 10);
     if (!Number.isFinite(port) || !Number.isFinite(pid)) continue;
     if (port < portFirst || port > portLast) continue;
     found.push({ port, pid });
@@ -23,10 +31,40 @@ export function parseNetstat(text: string, portFirst: number, portLast: number):
   });
 }
 
-export async function listListeners(portFirst: number, portLast: number): Promise<TcpListener[]> {
-  const result = await run("netstat.exe", ["-ano"], { timeoutMs: 15_000 });
+export async function listListeners(
+  portFirst: number,
+  portLast: number,
+  localHost?: string,
+): Promise<TcpListener[]> {
+  // cdp 等待端点时只需 TCP，且不应被几秒一次的轮询放大超时。
+  const result = await run("netstat.exe", localHost ? ["-ano", "-p", "tcp"] : ["-ano"], {
+    timeoutMs: localHost ? 3_000 : 15_000,
+  });
   if (result.code !== 0) return [];
-  return parseNetstat(result.stdout, portFirst, portLast);
+  return parseNetstat(result.stdout, portFirst, portLast, localHost);
+}
+
+/** 在启动前检测 IPv4/IPv6 回环冲突或 Windows 保留端口；不持有端口，也不终止占用进程。 */
+export async function canBindCdpPort(port: number): Promise<boolean> {
+  for (const host of ["127.0.0.1", "::1"]) {
+    const available = await new Promise<boolean>((resolve, reject) => {
+      const probe = createServer((socket) => socket.destroy());
+      probe.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE" || error.code === "EACCES") resolve(false);
+        else if (
+          host === "::1" &&
+          (error.code === "EADDRNOTAVAIL" || error.code === "EAFNOSUPPORT")
+        )
+          resolve(true);
+        else reject(error);
+      });
+      probe.listen({ port, host, exclusive: true }, () => {
+        probe.close((error) => (error ? reject(error) : resolve(true)));
+      });
+    });
+    if (!available) return false;
+  }
+  return true;
 }
 
 /** `DevToolsActivePort` 文件首行就是端口号。 */

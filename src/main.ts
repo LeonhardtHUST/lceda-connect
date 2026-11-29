@@ -7,6 +7,7 @@ import {
   stringValue,
   type OptionSpec,
 } from "./core/cliArgs.ts";
+import { isCdpPort } from "./core/cdpPort.ts";
 import { loadConfig, type ConfigOverrides } from "./core/config.ts";
 import { stdIo, type Io } from "./core/io.ts";
 import {
@@ -69,7 +70,7 @@ export const CDP_OPTIONS: readonly OptionSpec[] = [
     name: "port",
     type: "number",
     placeholder: "PORT",
-    description: "CDP 调试端口（等价 LCEDA_CDP_PORT）",
+    description: "CDP 调试端口（0 自动分配；启动时固定端口被占也改用自动分配）",
   },
 ];
 
@@ -528,6 +529,10 @@ export async function main(options: MainOptions): Promise<number> {
   const overrides: ConfigOverrides = {};
   const exePath = stringValue(parsed, "exe");
   const port = numberValue(parsed, "port");
+  if (group === "cdp" && port !== undefined && !isCdpPort(port, 0)) {
+    io.err(paint.red("  --port 必须是 0–65535 的整数"));
+    return 1;
+  }
   if (exePath !== undefined || port !== undefined) {
     overrides.cdp = { exePath, port };
   }

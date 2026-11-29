@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,6 +11,7 @@ import {
   buildStartArgs,
   clearProxyEnvironment,
   debugFlagRows,
+  dynamicPortRecords,
   exeMatches,
   formatDebugFlagRows,
   listDevToolsActivePortFiles,
@@ -17,10 +20,12 @@ import {
   parsePidRecord,
   readManagedPidFile,
   readPidRecord,
+  resolveActiveEndpoint,
   stalePidFile,
   writePidRecord,
 } from "../src/commands/cdp.ts";
-import { parseDevToolsActivePort } from "../src/core/netprobe.ts";
+import type { CdpConfig } from "../src/core/config.ts";
+import { canBindCdpPort, parseDevToolsActivePort, parseNetstat } from "../src/core/netprobe.ts";
 import type { ProcInfo } from "../src/core/types.ts";
 
 // 只测纯逻辑：临时目录 + 内存 env，不启动客户端、不结束任何进程。
@@ -297,5 +302,82 @@ test("parseDevToolsActivePortRecord 在端口之外同时解析第 2 行 browser
   // 端口口径必须与 core/netprobe 既有实现完全一致（现有行为不变）
   for (const text of ["9222\n/devtools/browser/a\n", "\uFEFF9222\r\nx\r\n", "0\n", "garbage"]) {
     expect(parseDevToolsActivePortRecord(text).port).toBe(parseDevToolsActivePort(text));
+  }
+});
+
+test("端口预检识别普通 TCP 监听，不结束或接管原监听", async () => {
+  const server = createServer();
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("缺少测试监听地址");
+    expect(await canBindCdpPort(address.port)).toBe(false);
+    expect(server.listening).toBe(true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("IPv4 回环端口归属不混入同端口的 IPv6 或 LAN 监听", () => {
+  const listeners = [
+    "TCP 127.0.0.1:9222 0.0.0.0:0 LISTENING 99",
+    "TCP [::1]:9222 [::]:0 LISTENING 98",
+    "TCP 192.168.0.1:9222 0.0.0.0:0 LISTENING 97",
+    "TCP 0.0.0.0:9222 0.0.0.0:0 LISTENING 96",
+  ];
+  expect(parseNetstat(listeners.join("\n"), 9222, 9222, "127.0.0.1").map(({ pid }) => pid)).toEqual(
+    [96, 99],
+  );
+});
+
+test("动态启动只考虑新增或变化且带 UUID 的端口文件", () => {
+  const before = new Map([
+    ["stale", "9222\n/devtools/browser/stale"],
+    ["changed", "9333\n/devtools/browser/old"],
+  ]);
+  const files = new Map([
+    ...before,
+    ["changed", "9333\n/devtools/browser/new"],
+    ["bare", "9000\n"],
+    ["invalid", "65536\n/devtools/browser/no"],
+  ]);
+  expect(dynamicPortRecords(files, before)).toEqual([{ port: 9333, uuid: "new" }]);
+});
+
+test("动态就绪校验同时拒绝错 UUID 和错误监听进程", async () => {
+  const dir = tempDir();
+  const file = path.join(dir, "LCEDA Pro", "cache.test", "DevToolsActivePort");
+  const server = createServer((_req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        Browser: "Test/1",
+        "Protocol-Version": "1.3",
+        webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser/live",
+      }),
+    );
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("缺少测试端口");
+    const { port } = address;
+    const cfg = { port: 0, bindHost: "127.0.0.1" } satisfies Pick<CdpConfig, "port" | "bindHost">;
+    const env = { LOCALAPPDATA: dir };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${port}\n/devtools/browser/old`);
+    expect(await resolveActiveEndpoint(cfg, env)).toBeNull();
+    fs.writeFileSync(file, `${port}\n/devtools/browser/live`);
+    expect(await resolveActiveEndpoint(cfg, env, { owner: async () => undefined })).toBeNull();
+    expect(
+      await resolveActiveEndpoint(cfg, env, {
+        owner: async (actual, flag) => (actual === port && flag === 0 ? 123 : undefined),
+      }),
+    ).toMatchObject({ port, dynamic: true, ownerPid: 123 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -336,6 +336,8 @@ lceda-connect sim run deck.cir --mode tran --out ./sim-out
 | `--node <PATH>`        | bridge           | 指定 `node.exe`（等价 `LCEDA_NODE`）                                |
 | `--script <PATH>`      | bridge           | 指定 `bridge-server.mjs`（等价 `LCEDA_BRIDGE_SCRIPT`）              |
 
+`cdp start` 会先检查请求的固定端口；不可绑定时在启动前改用 `0`，不结束占用进程。用 `cdp start --json` 的 `port` 读取实际端口（`requestedPort` 是请求值）。WSL 的 `mcp host --start-client` 会自动回读并传给 Windows MCP，详见[传输模式](docs/transports.md#22-自动启动客户端可选)。
+
 ## 环境变量
 
 | 变量                   | 作用                                             | 默认值                         |

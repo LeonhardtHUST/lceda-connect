@@ -110,7 +110,7 @@ const EnvironmentConfigSchema = z
 const CdpConfigSchema = z
   .object({
     host: z.string().min(1).optional(),
-    port: z.number().int().min(1).max(65_535).optional(),
+    port: z.number().int().min(0).max(65_535).optional(),
     /** 附加扫描区间 [start, end]。 */
     scan: z.tuple([z.number().int().min(1), z.number().int().min(1)]).optional(),
   })

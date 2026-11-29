@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { networkInterfaces } from "node:os";
 
+import { HOST_CDP_PORT_ENV, HOST_CDP_UUID_ENV } from "./cdpPort.ts";
 import { windowsPathToWslPath, wslPathToWindowsPath } from "./environment.ts";
 
 /**
@@ -103,6 +104,8 @@ const OVERLAY_ENV_KEYS = [
   "LCEDA_WINDOWS_HOST_SOURCE",
   "LCEDA_CDP_HOST",
   "LCEDA_CDP_PORT",
+  HOST_CDP_PORT_ENV,
+  HOST_CDP_UUID_ENV,
   "LCEDA_CDP_SCAN",
   "LCEDA_BRIDGE_HOST",
   "LCEDA_BRIDGE_PORT_FIRST",
@@ -112,6 +115,22 @@ const OVERLAY_ENV_KEYS = [
   "LCEDA_PYTHON",
   "NGSPICE_BIN",
 ];
+
+/** env 只设置 Linux 侧环境；WSLENV 才会把这些值带进 Win32 进程。 */
+export function windowsInteropEnv(
+  env: NodeJS.ProcessEnv,
+  inheritedWslEnv?: string,
+): NodeJS.ProcessEnv {
+  const overlay = [...TRANSLATE_ENV_KEYS, ...OVERLAY_ENV_KEYS].filter(
+    (key) => env[key] !== undefined,
+  );
+  const replaced = new Set(overlay);
+  // 路径已经手动转过，不沿用 /p 或 /l；保留其它调用端的映射。
+  const mappings = (inheritedWslEnv ?? "")
+    .split(":")
+    .filter((item) => item !== "" && !replaced.has(item.split("/")[0].toUpperCase()));
+  return { ...env, WSLENV: [...mappings, ...overlay.map((key) => `${key}/w`)].join(":") };
+}
 
 /** 这些 WSL 专用配置在 Windows 子进程里没有意义，强制丢弃。 */
 const WSL_ONLY_ENV_KEYS = [

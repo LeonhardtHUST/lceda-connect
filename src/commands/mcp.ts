@@ -57,7 +57,12 @@ export const MCP_OPTIONS: readonly OptionSpec[] = [
     placeholder: "HOST",
     description: "http 监听地址（默认 127.0.0.1；wsl=自动取 WSL 虚拟网卡地址）",
   },
-  { name: "port", type: "number", placeholder: "PORT", description: "http 监听端口（默认 3939）" },
+  {
+    name: "port",
+    type: "number",
+    placeholder: "PORT",
+    description: "http 监听端口（默认 3939）；host 动作为 CDP 端口（0 自动分配）",
+  },
   { name: "path", type: "string", placeholder: "/mcp", description: "http 端点路径（默认 /mcp）" },
   {
     name: "token",
@@ -111,6 +116,7 @@ export function mcpHelp(): string[] {
     paint.white("  示例:"),
     "    lceda-connect mcp http --host wsl --port 3939 --token secret",
     "    lceda-connect mcp host --toolsets live",
+    "    lceda-connect mcp host --start-client --port 0",
     "    lceda-connect mcp host --print-config",
     "",
     paint.white("  MCP 客户端配置示例:"),
@@ -287,13 +293,9 @@ export async function runMcpGroup(
     if (selected) forwardArgs.push("--toolsets", selected);
     forwardArgs.push(...extras);
     const clientPort = numberValue(parsed, "port");
-    const hostEnv =
-      clientPort !== undefined
-        ? { ...effectiveEnv, LCEDA_CDP_PORT: String(clientPort) }
-        : effectiveEnv;
     const { runMcpHost } = await import("./mcpHost.ts");
     return await runMcpHost({
-      env: hostEnv,
+      env: effectiveEnv,
       io,
       forwardArgs,
       nodePath: stringValue(parsed, "node"),

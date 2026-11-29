@@ -1,6 +1,11 @@
 import { expect, test } from "vite-plus/test";
 
-import { buildMcpHostPlan, decideClientStart, runMcpHost } from "../src/commands/mcpHost.ts";
+import {
+  buildMcpHostPlan,
+  decideClientStart,
+  ensureClient,
+  runMcpHost,
+} from "../src/commands/mcpHost.ts";
 import { createMemoryIo } from "../src/core/io.ts";
 import type { InteropProbes } from "../src/core/windowsHost.ts";
 
@@ -62,7 +67,8 @@ test("--print-config 输出可直接粘贴的 stdio 配置", async () => {
   const io = createMemoryIo();
   const code = await runMcpHost({
     io,
-    env: ENV,
+    env: { ...ENV, WSLENV: "OTHER/u:lceda_cdp_port/p:LCEDA_CONFIG/p", LCEDA_CDP_PORT: "9222" },
+    clientPort: 9333,
     printConfig: true,
     forwardArgs: ["--toolsets", "live"],
     probes: probes(
@@ -86,6 +92,15 @@ test("--print-config 输出可直接粘贴的 stdio 配置", async () => {
   ]);
   expect(config.mcpServers.lceda.env.LCEDA_CONFIG).toBe("D:\\proj\\lceda.json");
   expect(config.mcpServers.lceda.env.LCEDA_ENV).toBe("windows-native");
+  expect(config.mcpServers.lceda.env).toMatchObject({
+    LCEDA_CDP_PORT: "9333",
+    LCEDA_HOST_CDP_PORT: "9333",
+  });
+  const mappings = config.mcpServers.lceda.env.WSLENV.split(":");
+  expect(mappings).toContain("OTHER/u");
+  expect(mappings).toContain("LCEDA_CONFIG/w");
+  expect(mappings).not.toContain("LCEDA_CONFIG/p");
+  expect(mappings.filter((item) => /^LCEDA_CDP_PORT\//i.test(item))).toEqual(["LCEDA_CDP_PORT/w"]);
 });
 
 test("print-config 不回填被移除的 WSL 内部路径，并把警告打到 stderr", async () => {
@@ -109,20 +124,81 @@ test("print-config 不回填被移除的 WSL 内部路径，并把警告打到 s
   expect(io.errors.join("\n")).toContain("WSL 内部路径");
 });
 
-test("start-client 决策：目标端口已在跑就跳过，不杀其它端口/无端口的客户端", () => {
-  expect(
-    decideClientStart({ instances: [1], debugFlagged: [{ pid: 1, port: 9333 }] }, 9333),
-  ).toMatchObject({ action: "skip" });
-  expect(
-    decideClientStart({ instances: [1], debugFlagged: [{ pid: 1, port: 9222 }] }, 9333),
-  ).toMatchObject({ action: "error" });
-  expect(decideClientStart({ instances: [1], debugFlagged: [] }, 9333)).toMatchObject({
-    action: "error",
+test("start-client 只复用已验证端点，不凭命令行参数跳过探测", () => {
+  const instances = [1];
+  const debugFlagged = [{ pid: 1, port: 9333 }];
+  expect(decideClientStart({ instances, debugFlagged, port: null }, 9333).action).toBe("error");
+  expect(decideClientStart({ instances, debugFlagged, port: 9333 }, 9333)).toMatchObject({
+    action: "skip",
+    runningPort: 9333,
   });
-  expect(decideClientStart({ instances: [], debugFlagged: [] }, 9333)).toMatchObject({
-    action: "start",
+  expect(decideClientStart({ instances, port: 9333 }, 9222).action).toBe("error");
+  expect(decideClientStart({ instances, port: null }, 9333).action).toBe("error");
+  expect(decideClientStart({ instances, port: 49152, dynamic: true }, 9333)).toMatchObject({
+    action: "skip",
+    runningPort: 49152,
   });
-  expect(decideClientStart(null, 9333)).toMatchObject({ action: "start" });
+  expect(decideClientStart({ instances: [], port: null }, 0).action).toBe("start");
+  expect(decideClientStart(null, 9333).action).toBe("error");
+});
+
+function fakePlan() {
+  const { plan } = buildMcpHostPlan({
+    env: ENV,
+    io: createMemoryIo(),
+    probes: probes(
+      (file) =>
+        file === "/mnt/c/nodejs/node.exe" ||
+        file === "/mnt/c/pnpm/global/lceda-connect/dist/cli-mcp.mjs",
+    ),
+  });
+  if (!plan) throw new Error("没有测试启动计划");
+  return plan;
+}
+
+test.each([0, 9222])("start-client 透传请求端口 %i，读取 Windows 实际端口", async (port) => {
+  const calls: string[][] = [];
+  const result = await ensureClient(fakePlan(), port, createMemoryIo(), async (_plan, args) => {
+    calls.push([...args]);
+    return {
+      code: 0,
+      stderr: "",
+      stdout: JSON.stringify(
+        args[1] === "status"
+          ? { instances: [], port: null }
+          : {
+              ok: true,
+              port: 49152,
+              webSocketDebuggerUrl: "ws://127.0.0.1:49152/devtools/browser/test-uuid",
+            },
+      ),
+    };
+  });
+  expect(calls).toEqual([
+    ["cdp", "status", "--port", String(port), "--json"],
+    ["cdp", "start", "--port", String(port), "--json"],
+  ]);
+  expect(result).toEqual({ port: 49152, uuid: "test-uuid" });
+});
+
+test("旧版、已有未验证实例及启动超时时均不补启", async () => {
+  for (const status of [
+    { instances: [] },
+    { instances: [1], port: null },
+    { instances: [], port: null },
+  ]) {
+    const calls: string[] = [];
+    const result = await ensureClient(fakePlan(), 9333, createMemoryIo(), async (_plan, args) => {
+      calls.push(args[1]);
+      return args[1] === "start"
+        ? { code: 124, stdout: "", stderr: "timeout" }
+        : { code: 0, stdout: JSON.stringify(status), stderr: "" };
+    });
+    expect(result).toBeNull();
+    expect(calls).toEqual(
+      status.port === null && status.instances.length === 0 ? ["status", "start"] : ["status"],
+    );
+  }
 });
 
 test("没有 Windows 安装时 print-config 也失败并报错", async () => {

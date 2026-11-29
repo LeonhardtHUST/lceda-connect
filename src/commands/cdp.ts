@@ -2,14 +2,20 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { isCdpPort } from "../core/cdpPort.ts";
 import type { AppConfig, CdpConfig } from "../core/config.ts";
-import { parseBrowserUuidLine } from "../cdp/discover.ts";
+import { browserUuid, looksLikeCdp, parseBrowserUuidLine } from "../cdp/discover.ts";
 import { run } from "../core/exec.ts";
 import { ensureDir, exists, listDirs, readText, removeFile, writeText } from "../core/fsx.ts";
 import type { Io } from "../core/io.ts";
-import { parseDevToolsActivePort, probeCdpVersion } from "../core/netprobe.ts";
+import {
+  canBindCdpPort,
+  listListeners,
+  parseDevToolsActivePort,
+  probeCdpVersion,
+} from "../core/netprobe.ts";
 import { paint } from "../core/term.ts";
-import type { ProcInfo } from "../core/types.ts";
+import type { CdpInfo, ProcInfo } from "../core/types.ts";
 import { isPidAlive, listProcesses, sleep, terminateProcess } from "../core/windows.ts";
 import type { CdpAction, CdpOptions, CommandContext } from "./types.ts";
 
@@ -211,7 +217,7 @@ export function debugFlagRows(processes: readonly ProcInfo[]): DebugFlagRow[] {
     if (!proc.commandLine) continue;
     if (isSubProcess(proc.commandLine)) continue;
     if (!/--remote-debugging-port=/.test(proc.commandLine)) continue;
-    const match = /--remote-debugging-port=(\d+)/.exec(proc.commandLine);
+    const match = /(?:^|[\s"])--remote-debugging-port=(\d+)(?=[\s"]|$)/.exec(proc.commandLine);
     const port = match ? Number.parseInt(match[1] ?? "", 10) : 0;
     rows.push({ pid: proc.pid, port: Number.isFinite(port) && port > 0 ? port : 0 });
   }
@@ -223,12 +229,8 @@ export function formatDebugFlagRows(rows: readonly DebugFlagRow[]): string {
   return rows.map((row) => `PID ${row.pid}→${row.port > 0 ? String(row.port) : "动态"}`).join(", ");
 }
 
-async function instanceProcesses(cfg: CdpConfig): Promise<ProcInfo[]> {
-  return await listProcesses(processNameFilter(cfg.exePath));
-}
-
-async function instancePids(cfg: CdpConfig): Promise<number[]> {
-  return mainInstancePids(await instanceProcesses(cfg));
+async function instanceProcesses(cfg: AppConfig): Promise<ProcInfo[]> {
+  return await listProcesses(processNameFilter(clientExecutable(cfg)), true);
 }
 
 // ─── 代理环境变量 ────────────────────────────────────────────────────
@@ -337,52 +339,100 @@ function secondLine(text: string): string {
   return lines[1] ?? "";
 }
 
-/**
- * 解析当前活动端口：先探配置端口（/json/version 里有 Browser 才算），
- * 否则再扫 DevToolsActivePort。探不到返回 0。
- */
-async function resolveActivePort(cfg: CdpConfig, env: NodeJS.ProcessEnv): Promise<number> {
-  if (cfg.port > 0) {
-    const info = await probeCdpVersion(cfg.port, cfg.bindHost);
-    return info ? cfg.port : 0;
-  }
-  for (const file of listDevToolsActivePortFiles(env.LOCALAPPDATA ?? "")) {
-    const record = parseDevToolsActivePortRecord(readText(file) ?? "");
-    if (record.port <= 0) continue;
-    const info = await probeCdpVersion(record.port, cfg.bindHost);
-    if (info) return record.port;
-  }
-  return 0;
+interface ActiveEndpoint {
+  port: number;
+  info: CdpInfo;
+  dynamic: boolean;
+  ownerPid?: number;
 }
 
-/** start 用：先等 500ms 再探（给客户端一个起端口的时间）。 */
-async function waitForActivePort(
-  cfg: CdpConfig,
+function profilePortFiles(env: NodeJS.ProcessEnv): Map<string, string> {
+  return new Map(
+    listDevToolsActivePortFiles(env.LOCALAPPDATA ?? "").flatMap((file) => {
+      const text = readText(file);
+      return text === null ? [] : [[file, text] as const];
+    }),
+  );
+}
+
+/** 当前启动只能接受新写入的端口文件，且 browser UUID 必须一致。 */
+export function dynamicPortRecords(
+  files: ReadonlyMap<string, string>,
+  before?: ReadonlyMap<string, string>,
+): DevToolsActivePortRecord[] {
+  return [...files].flatMap(([file, text]) => {
+    if (before?.get(file) === text) return [];
+    const record = parseDevToolsActivePortRecord(text);
+    return isCdpPort(record.port) && record.uuid ? [record] : [];
+  });
+}
+
+type ResolveOwner = (port: number, flag: number) => Promise<number | undefined>;
+
+function ownerFrom(flags: readonly DebugFlagRow[], host: string): ResolveOwner {
+  return async (port, flag) => {
+    const listeners = await listListeners(port, port, host);
+    // 绑定状态不明确时不猜；浏览器也能返回合法的 /json/version。
+    const pids = new Set(listeners.map(({ pid }) => pid));
+    if (pids.size !== 1) return undefined;
+    return flags.find((row) => row.port === flag && pids.has(row.pid))?.pid;
+  };
+}
+
+export async function resolveActiveEndpoint(
+  cfg: Pick<CdpConfig, "port" | "bindHost">,
   env: NodeJS.ProcessEnv,
-  budgetMs: number,
-): Promise<number> {
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    await sleep(ENDPOINT_POLL_MS);
-    const port = await resolveActivePort(cfg, env);
-    if (port > 0) return port;
+  options: { owner?: ResolveOwner; before?: ReadonlyMap<string, string> } = {},
+): Promise<ActiveEndpoint | null> {
+  const probe = async (port: number, uuid?: string): Promise<ActiveEndpoint | null> => {
+    const info = await probeCdpVersion(port, cfg.bindHost);
+    if (!looksLikeCdp(info)) return null;
+    const liveUuid = browserUuid(info);
+    if ((options.owner && !liveUuid) || (uuid && liveUuid !== uuid)) return null;
+    const ownerPid = await options.owner?.(port, uuid ? 0 : port);
+    if (options.owner && ownerPid === undefined) return null;
+    return { port, info, dynamic: !!uuid, ownerPid };
+  };
+  if (cfg.port > 0) return await probe(cfg.port);
+  const matched = new Map<number, ActiveEndpoint>();
+  for (const { port, uuid } of dynamicPortRecords(profilePortFiles(env), options.before)) {
+    if (matched.has(port)) continue;
+    const endpoint = await probe(port, uuid);
+    if (endpoint) matched.set(port, endpoint);
   }
-  return 0;
+  return matched.size === 1 ? [...matched.values()][0] : null;
 }
 
-/** ensure 用：先探一次，不行再等，直到预算用完。 */
+async function resolveRunningEndpoint(
+  cfg: AppConfig,
+  env: NodeJS.ProcessEnv,
+  flags?: readonly DebugFlagRow[],
+): Promise<ActiveEndpoint | null> {
+  if (process.platform !== "win32") return await resolveActiveEndpoint(cfg.cdp, env);
+  const flagged = flags ?? debugFlagRows(await instanceProcesses(cfg));
+  const owner = ownerFrom(flagged, cfg.cdp.bindHost);
+  if (cfg.cdp.port > 0 && flagged.some((row) => row.port === cfg.cdp.port)) {
+    const fixed = await resolveActiveEndpoint(cfg.cdp, env, { owner });
+    if (fixed) return fixed;
+  }
+  // 也能读回此前由固定端口冲突退避到 0 的实例。
+  return flagged.some((row) => row.port === 0)
+    ? await resolveActiveEndpoint({ ...cfg.cdp, port: 0 }, env, { owner })
+    : null;
+}
+
 async function waitForEndpoint(
-  cfg: CdpConfig,
-  env: NodeJS.ProcessEnv,
+  probe: () => Promise<ActiveEndpoint | null>,
   budgetMs: number,
-): Promise<number> {
+): Promise<ActiveEndpoint | null> {
   const deadline = Date.now() + budgetMs;
-  for (;;) {
-    const port = await resolveActivePort(cfg, env);
-    if (port > 0) return port;
-    if (Date.now() >= deadline) return 0;
+  do {
+    const endpoint = await probe();
+    if (endpoint) return endpoint;
+    if (Date.now() >= deadline) break;
     await sleep(ENDPOINT_POLL_MS);
-  }
+  } while (Date.now() < deadline);
+  return null;
 }
 
 // ─── 启动客户端 ──────────────────────────────────────────────────────
@@ -516,7 +566,7 @@ async function runStart(
     return 1;
   }
 
-  const processes = await instanceProcesses(cfg.cdp);
+  const processes = await instanceProcesses(cfg);
   const instances = mainInstancePids(processes);
   if (instances.length > 0 && !options.force) {
     const reason = `检测到已有客户端实例在运行（PID ${instances.join(", ")}）。`;
@@ -566,8 +616,6 @@ async function runStart(
     }
   }
 
-  const startArgs = buildStartArgs(cfg.cdp.port, options.proxyServer);
-
   let ready = await probeNetReady();
   if (!ready && options.waitOnlineSec > 0) {
     reporter.say(
@@ -597,6 +645,16 @@ async function runStart(
     );
   }
 
+  const requestedPort = cfg.cdp.port;
+  const port = requestedPort > 0 && !(await canBindCdpPort(requestedPort)) ? 0 : requestedPort;
+  if (requestedPort !== port) {
+    reporter.say(
+      `端口 ${requestedPort} 已占用或不可绑定，改由客户端分配空闲端口（不会结束占用进程）。`,
+      paint.yellow,
+    );
+  }
+  const before = port === 0 ? profilePortFiles(env) : undefined;
+  const startArgs = buildStartArgs(port, options.proxyServer);
   reporter.say(`启动：${exePath} ${startArgs.join(" ")}`);
   const launched = launchClient(exePath, startArgs, cfg.cdp.logFile, env);
   if (launched.pid === null) {
@@ -614,8 +672,22 @@ async function runStart(
 
   writePidRecord(cfg.cdp.pidFile, { pid: launched.pid, exe: exePath });
 
-  const activePort = await waitForActivePort(cfg.cdp, env, cfg.cdp.startWaitMs);
-  if (activePort <= 0) {
+  const launchedPid = launched.pid;
+  const owner: ResolveOwner | undefined =
+    process.platform === "win32"
+      ? async (activePort, flag) => {
+          // 启动器可能退出并换一个主进程；只接受本次出现的 EasyEDA 进程。
+          const current = debugFlagRows(await instanceProcesses(cfg)).filter(
+            (row) => !instances.includes(row.pid),
+          );
+          return await ownerFrom(current, cfg.cdp.bindHost)(activePort, flag);
+        }
+      : undefined;
+  const active = await waitForEndpoint(
+    () => resolveActiveEndpoint({ ...cfg.cdp, port }, env, { before, owner }),
+    cfg.cdp.startWaitMs,
+  );
+  if (!active) {
     const reason = `${Math.round(cfg.cdp.startWaitMs / 1000)} 秒内没等到 CDP 端点。`;
     reporter.say(`${reason}日志：${cfg.cdp.logFile}`, paint.yellow);
     if (!isPidAlive(launched.pid)) {
@@ -625,33 +697,31 @@ async function runStart(
       );
     } else {
       reporter.say(
-        "进程还在但端口没起来，多半是端口被占用。换一个端口，或改用 --port 0 让客户端自己挑端口。",
+        "进程还在但未验证到它的调试端点。请检查日志；要重试请先保存并退出客户端，不会自动重启。",
         paint.yellow,
       );
     }
-    reporter.emit({ action: label, ok: false, pid: launched.pid, reason });
+    reporter.emit({ action: label, ok: false, pid: launchedPid, requestedPort, reason });
     return 1;
   }
 
-  const info = await probeCdpVersion(activePort, cfg.cdp.bindHost);
-
-  // 校准 pid：Electron 启动器进程可能在 fork 后自己退出，真正持有窗口的是另一个主进程。
-  // 不校准的话 status 会一直报「pid 文件已过期」、stop 也停不掉。
-  const live = await instancePids(cfg.cdp);
-  let finalPid = launched.pid;
-  if (live.length > 0 && !live.includes(launched.pid)) {
-    finalPid = live[0];
+  const { info } = active;
+  const finalPid = active.ownerPid ?? launchedPid;
+  if (finalPid !== launchedPid) {
     writePidRecord(cfg.cdp.pidFile, { pid: finalPid, exe: exePath });
-    reporter.say(`pid 已校准：${launched.pid} → ${finalPid}（启动器进程已退出，实际主进程是它）`);
+    reporter.say(`pid 已校准：${launchedPid} → ${finalPid}（实际监听调试端口的主进程）`);
   }
 
-  const endpoint = endpointUrl(cfg.cdp.bindHost, activePort);
+  const endpoint = endpointUrl(cfg.cdp.bindHost, active.port);
   reporter.say(`端点就绪：${endpoint}`, paint.green);
   reporter.say(`Browser：${info?.Browser ?? "未知"}`);
   reporter.emit({
     action: label,
     ok: true,
     pid: finalPid,
+    requestedPort,
+    port: active.port,
+    dynamic: active.dynamic,
     exe: exePath,
     endpoint,
     browser: info?.Browser ?? null,
@@ -667,7 +737,7 @@ async function runEnsure(options: CdpOptions, ctx: CommandContext): Promise<numb
   const { cfg, env } = ctx;
   const reporter = new Reporter(ctx.io, options.json);
 
-  const instances = mainInstancePids(await instanceProcesses(cfg.cdp));
+  const instances = mainInstancePids(await instanceProcesses(cfg));
   if (instances.length === 0) {
     reporter.say("没有在跑的客户端，按 start 起一个。", paint.yellow);
     return await runStart(options, ctx, "ensure");
@@ -675,10 +745,10 @@ async function runEnsure(options: CdpOptions, ctx: CommandContext): Promise<numb
 
   // 有进程就给它一个自重启窗口：客户端自重启是「先让旧进程退出、再拉起新进程」，
   // 期间端口由旧进程持有；新进程若绑不上会静默降级（Chromium 只记一条警告）。
-  const activePort = await waitForEndpoint(cfg.cdp, env, ENSURE_WAIT_MS);
-  if (activePort > 0) {
-    const info = await probeCdpVersion(activePort, cfg.cdp.bindHost);
-    const endpoint = endpointUrl(cfg.cdp.bindHost, activePort);
+  const active = await waitForEndpoint(() => resolveRunningEndpoint(cfg, env), ENSURE_WAIT_MS);
+  if (active) {
+    const { info, port } = active;
+    const endpoint = endpointUrl(cfg.cdp.bindHost, port);
     reporter.say(`端点可用：${endpoint}`, paint.green);
     reporter.say(`Browser：${info?.Browser ?? "未知"}`);
     reporter.say(
@@ -689,6 +759,7 @@ async function runEnsure(options: CdpOptions, ctx: CommandContext): Promise<numb
       action: "ensure",
       ok: true,
       started: false,
+      port,
       endpoint,
       browser: info?.Browser ?? null,
       webSocketDebuggerUrl: info?.webSocketDebuggerUrl ?? null,
@@ -697,7 +768,7 @@ async function runEnsure(options: CdpOptions, ctx: CommandContext): Promise<numb
     return 0;
   }
 
-  const flagged = debugFlagRows(await instanceProcesses(cfg.cdp));
+  const flagged = debugFlagRows(await instanceProcesses(cfg));
   let reason: string;
   if (flagged.length === 0) {
     reason = `客户端在跑（PID ${instances.join(", ")}），但命令行里没有 --remote-debugging-port。`;
@@ -737,7 +808,7 @@ async function runStatus(options: CdpOptions, ctx: CommandContext): Promise<numb
 
   const managed = await resolveManagedProcess(cfg.cdp);
   const managedFile = readManagedPidFile(cfg.cdp);
-  const processes = await instanceProcesses(cfg.cdp);
+  const processes = await instanceProcesses(cfg);
   const instances = mainInstancePids(processes);
   const flagged = debugFlagRows(processes);
 
@@ -750,12 +821,12 @@ async function runStatus(options: CdpOptions, ctx: CommandContext): Promise<numb
     if (stale) reporter.say(`pid 文件已过期：${stale}`);
   }
 
-  const activePort = await resolveActivePort(cfg.cdp, env);
-  const info = activePort > 0 ? await probeCdpVersion(activePort, cfg.cdp.bindHost) : null;
+  const active = await resolveRunningEndpoint(cfg, env, flagged);
+  const info = active?.info;
   let reason: string | null = null;
 
-  if (activePort > 0) {
-    reporter.say(`端点：${endpointUrl(cfg.cdp.bindHost, activePort)}`, paint.green);
+  if (active) {
+    reporter.say(`端点：${endpointUrl(cfg.cdp.bindHost, active.port)}`, paint.green);
     reporter.say(`Browser：${info?.Browser ?? "未知"}`);
     reporter.say(`WebSocket：${info?.webSocketDebuggerUrl ?? "未知"}`);
   } else {
@@ -765,8 +836,10 @@ async function runStatus(options: CdpOptions, ctx: CommandContext): Promise<numb
       reason = "客户端没有在运行。";
     } else if (flagged.length === 0) {
       reason = "客户端进程没带 --remote-debugging-port：这个实例开不出端口。";
+    } else if (flagged.every((row) => row.port !== cfg.cdp.port && row.port !== 0)) {
+      reason = `所请求的端口 ${cfg.cdp.port || "（动态）"} 与客户端调试参数不符（${formatDebugFlagRows(flagged)}）。`;
     } else {
-      reason = `客户端进程带了端口（${formatDebugFlagRows(flagged)}）但没响应：可能还在自重启，或端口被占。`;
+      reason = `客户端进程带了端口（${formatDebugFlagRows(flagged)}）但未验证到端点：可能还在自重启，或端口被占。`;
     }
     reporter.say(`  ${reason}`, paint.yellow);
   }
@@ -778,7 +851,9 @@ async function runStatus(options: CdpOptions, ctx: CommandContext): Promise<numb
     pid: reportedPid,
     exe: reportedExe,
     running: reportedPid !== null && isPidAlive(reportedPid),
-    endpoint: activePort > 0 ? endpointUrl(cfg.cdp.bindHost, activePort) : null,
+    port: active?.port ?? null,
+    dynamic: active?.dynamic ?? false,
+    endpoint: active ? endpointUrl(cfg.cdp.bindHost, active.port) : null,
     browser: info?.Browser ?? null,
     webSocketDebuggerUrl: info?.webSocketDebuggerUrl ?? null,
     instances,
@@ -795,18 +870,19 @@ async function runEndpoint(options: CdpOptions, ctx: CommandContext): Promise<nu
   const { cfg, env } = ctx;
   const reporter = new Reporter(ctx.io, options.json);
 
-  const activePort = await resolveActivePort(cfg.cdp, env);
-  if (activePort <= 0) {
+  const active = await resolveRunningEndpoint(cfg, env);
+  if (!active) {
     reporter.say("没有可用的 CDP 端点。");
     reporter.emit({ endpoint: null, webSocketDebuggerUrl: null, reason: "没有可用的 CDP 端点。" });
     return 2;
   }
 
-  const info = await probeCdpVersion(activePort, cfg.cdp.bindHost);
-  const endpoint = endpointUrl(cfg.cdp.bindHost, activePort);
+  const { info, port } = active;
+  const endpoint = endpointUrl(cfg.cdp.bindHost, port);
   reporter.say(endpoint);
   reporter.say(info?.webSocketDebuggerUrl ?? "");
   reporter.emit({
+    port,
     endpoint,
     webSocketDebuggerUrl: info?.webSocketDebuggerUrl ?? null,
     reason: null,

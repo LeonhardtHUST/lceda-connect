@@ -35,19 +35,22 @@ export function parseProcessJson(text: string): ProcInfo[] {
  * 列出进程（含命令行）。命令行只有 Win32_Process 能拿到，因此固定走 PowerShell；
  * 非 Windows 平台返回空数组，调用方据此自然降级。
  */
-export async function listProcesses(filterName?: string): Promise<ProcInfo[]> {
+export async function listProcesses(filterName?: string, strict = false): Promise<ProcInfo[]> {
   if (!IS_WINDOWS) return [];
   const filter = filterName ? ` -Filter "Name='${filterName.replace(/'/g, "''")}'"` : "";
   const script =
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
-    `Get-CimInstance Win32_Process${filter} | ` +
+    `Get-CimInstance Win32_Process${filter} -ErrorAction Stop | ` +
     "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress -Depth 3";
   const result = await run(
     "powershell.exe",
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
     { timeoutMs: 20_000 },
   );
-  if (result.code !== 0) return [];
+  if (result.code !== 0) {
+    if (strict) throw new Error("无法读取 Windows 客户端进程列表；已停止以避免重复启动");
+    return [];
+  }
   return parseProcessJson(result.stdout);
 }
 

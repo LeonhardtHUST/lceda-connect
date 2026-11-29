@@ -311,3 +311,16 @@ test("main 在没有配置文件时正常列出 MCP 工具；配置错误时退�
   expect(badCode).toBe(1);
   expect(badIo.errors.join("\n")).toContain("配置不合法");
 });
+
+test("CDP 配置保留 0，host 已选端口不被 Windows 二次加载配置覆盖", () => {
+  const config = parseConfigFile(JSON.stringify({ cdp: { port: 0 } }));
+  expect(configToEnv(config.config)).toMatchObject({ LCEDA_CDP_PORT: "0" });
+  expect(loadConfig({ LCEDA_CDP_PORT: "0" }).cdp.port).toBe(0);
+  const runtime = resolveRuntime({
+    argv: ["--config", "test.json", "mcp"],
+    env: { LCEDA_CDP_PORT: "49152", LCEDA_HOST_CDP_PORT: "49152" },
+    readFile: () => JSON.stringify({ cdp: { port: 9222 } }),
+  });
+  expect(runtime.env.LCEDA_CDP_PORT).toBe("9222");
+  expect(loadConfig(runtime.env).cdp.port).toBe(49152);
+});

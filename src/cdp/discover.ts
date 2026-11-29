@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { HOST_CDP_PORT_ENV, HOST_CDP_UUID_ENV, parseCdpPort } from "../core/cdpPort.ts";
 import { homeDir } from "../core/config.ts";
 import { CdpError } from "./errors.ts";
 
@@ -295,24 +296,31 @@ export async function discover(
 ): Promise<DiscoverOutput> {
   requireAllowedHost(host, options.allowedHosts);
 
+  const env = options.env ?? process.env;
+  const pinnedPort = parseCdpPort(env[HOST_CDP_PORT_ENV], 0);
+  // host 已做端口选择，不因扫描或其它 profile 而连接到不同进程。
+  const port = pinnedPort !== undefined ? options.port || pinnedPort : options.port;
+  const pinnedUuid =
+    pinnedPort !== undefined && port === pinnedPort ? env[HOST_CDP_UUID_ENV] : undefined;
+  const profileOnly = pinnedPort === 0 && !port;
   const records =
     options.records ??
-    readDevToolsActivePorts(
-      profileRoots(options.env ?? process.env, options.platform ?? process.platform),
-    );
+    readDevToolsActivePorts(profileRoots(env, options.platform ?? process.platform));
 
-  const candidates: Candidate[] = records.map((record) => ({
-    port: record.port,
-    source: "DevToolsActivePort",
-    profile: record.file,
-    uuid: record.uuid,
-  }));
+  const candidates: Candidate[] = records
+    .filter((record) => pinnedPort === undefined || profileOnly || record.port === port)
+    .map((record) => ({
+      port: record.port,
+      source: "DevToolsActivePort",
+      profile: record.file,
+      uuid: record.uuid,
+    }));
 
-  if (options.port !== undefined && options.port > 0) {
-    candidates.push({ port: options.port, source: "cli", profile: "", uuid: "" });
+  if (port !== undefined && port > 0) {
+    candidates.push({ port, source: "cli", profile: "", uuid: "" });
   }
 
-  if (options.scan) {
+  if (options.scan && pinnedPort === undefined) {
     const low = Math.max(1, Math.trunc(options.scan[0]));
     const high = Math.min(65535, Math.trunc(options.scan[1]));
     for (let port = low; port <= high; port += 1) {
@@ -350,8 +358,11 @@ export async function discover(
     });
   }
 
-  const authentic = results.filter((item) => item.cdp && item.uuidMatch === true);
-  const unattributed = results.filter((item) => item.cdp && item.uuidMatch !== true);
+  const eligible = results.filter(
+    (item) => item.cdp && (!pinnedUuid || browserUuid(item.version) === pinnedUuid),
+  );
+  const authentic = eligible.filter((item) => item.uuidMatch === true);
+  const unattributed = profileOnly ? [] : eligible.filter((item) => item.uuidMatch !== true);
   const livePorts = [...new Set(results.filter((item) => item.cdp).map((item) => item.port))].sort(
     (left, right) => left - right,
   );
@@ -373,10 +384,7 @@ export async function resolveEndpoint(
 
 /** 从环境变量读取默认端口；没配置时返回 undefined（不要凭空多出一个候选）。 */
 export function defaultPortFromEnv(env: NodeJS.ProcessEnv): number | undefined {
-  const raw = env.LCEDA_CDP_PORT;
-  if (!raw) return undefined;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  return parseCdpPort(env[HOST_CDP_PORT_ENV], 0) ?? parseCdpPort(env.LCEDA_CDP_PORT);
 }
 
 /** 解析 `LOW-HIGH` 形式的端口区间；格式不对返回 null。 */

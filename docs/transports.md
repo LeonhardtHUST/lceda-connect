@@ -127,19 +127,17 @@ WSL 的 MCP 客户端按标准 stdio 配置，但让 MCP 进程实际跑在 Wind
 }
 ```
 
-想让 MCP 启动时顺带确保 EasyEDA 带调试端口运行，加 `--start-client`（`--port` 指定调试端口）：
+客户端已带固定调试端口运行时，可以只指定连接端口，不启动 GUI：
 
 ```bash
-npx -y lceda-connect mcp host --start-client --port 9333
+npx -y lceda-connect mcp host --port 9333
 ```
-
-它委托 Windows 侧 `lceda-cdp status/start`：客户端已在目标端口 → 直接复用；已在别的端口或没有调试端口 → **报错并提示手动退出，绝不杀进程**（未保存工程不会被自动关闭）。启动后最多等 45 秒端点就绪，避免超过 MCP 客户端 60 秒初始化上限。
 
 `mcp host` 会：
 
 1. 找到 Windows 的 `node.exe`（`LCEDA_WINDOWS_NODE` > `where node.exe` > 常见安装位置）；
 2. 找到 Windows 全局安装的 `lceda-connect/dist/cli-mcp.mjs`（`LCEDA_WINDOWS_MCP` > `pnpm/npm root -g` > `%APPDATA%\npm`）；
-3. 用 `cmd.exe /d /c set` 取真实 Windows 环境，把当前进程里的 `LCEDA_*` 配置叠加进去，`/mnt/d/...` 路径自动转 `D:\...`；强制 `LCEDA_ENV=windows-native`，丢弃 WSL 专用的 `LCEDA_LEDA_IN` / `LCEDA_WINDOWS_HOST` 并告警，避免 Windows 进程按 WSL 策略跑；
+3. 用 `cmd.exe /d /c set` 取真实 Windows 环境，把当前进程里的 `LCEDA_*` 配置叠加进去，`/mnt/d/...` 路径自动转 `D:\...`；强制 `LCEDA_ENV=windows-native`，丢弃 WSL 专用的 `LCEDA_LEDA_IN` / `LCEDA_WINDOWS_HOST` 并告警。经白名单筛选的配置由 `WSLENV` 传入 Windows，不需要手动导出端口；
 4. 以 stdio 透传拉起 Windows MCP（stdin 也转发，客户端关闭输入时子进程会退出）。
 
 非全局安装或自定义路径：
@@ -148,17 +146,19 @@ npx -y lceda-connect mcp host --start-client --port 9333
 npx -y lceda-connect mcp host --script 'D:\tools\lceda-connect\dist\cli-mcp.mjs'
 ```
 
-### 2.2 直接写 Windows 命令
-
-### 2.4 自动启动客户端（可选）
+### 2.2 自动启动客户端（可选）
 
 ```bash
 npx -y lceda-connect mcp host --start-client --port 9333
 ```
 
-安全边界：只启动，不结束任何用户进程；若 EasyEDA 已在运行但没有调试端口（或端口不一致），命令直接失败并提示先保存、退出客户端。这是刻意设计，避免自动化误关未保存工程。
+固定端口不可绑定时，启动前改用 Chromium 自动分配的端口；也可以直接传 `--port 0`。Windows 侧 CLI 验证实际监听进程（动态端口还须匹配 `DevToolsActivePort` 的 browser UUID），再把实际端口交给 MCP。WSL 侧与 Windows 侧都需要使用支持此功能的版本。
 
-`mcp host --print-config` 会先打印环境翻译告警（如被移除的 `/root`、`/tmp` 路径），再输出可粘贴的配置，等价于直接指定：
+已有客户端只在验证到所需端口或可用的动态端口时复用；其它情况提示先保存并手动退出。不会杀端口占用者或重启 EasyEDA。预检和启动分别最多等待 12 秒和 43 秒；超时不会再次发起启动。若 GUI 随后才就绪，可先运行 Windows 侧 `lceda-connect cdp status --json` 检查，再重新连接。
+
+### 2.3 直接写 Windows 命令
+
+`mcp host --print-config` 只生成配置、不启动客户端。它会先打印环境翻译告警（如被移除的 `/root`、`/tmp` 路径），再输出可粘贴的配置，等价于直接指定：
 
 ```json
 {
@@ -174,7 +174,7 @@ npx -y lceda-connect mcp host --start-client --port 9333
 
 WSL 的 `binfmt` 互操作会把这个 `/mnt/c/.../node.exe` 进程当 Windows 进程运行，stdin/stdout 正常承载 JSON-RPC。实测握手成功，`lceda_info` 返回 `platform: "win32"`、`environment.kind: "windows-native"`。
 
-### 2.3 注意
+### 2.4 注意
 
 - `mcp host` 只在 Linux/WSL 侧有意义；Windows 原生直接用 `lceda-connect mcp`（全局安装后也可用快捷入口 `lceda-mcp`）即可。
 - 当前进程里的 `/tmp/...`、`/root/...` 等纯 WSL 路径无法被 Windows 读取，会从子进程环境移除并告警；配置文件请放在 `/mnt/<盘>/...`。

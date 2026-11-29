@@ -1,9 +1,14 @@
 import { spawn } from "node:child_process";
 
+import { browserUuid } from "../cdp/discover.ts";
+import { HOST_CDP_PORT_ENV, HOST_CDP_UUID_ENV, isCdpPort, parseCdpPort } from "../core/cdpPort.ts";
+import { DEFAULT_CDP_PORT } from "../core/config.ts";
+
 import {
   resolveWindowsEnvironment,
   resolveWindowsMcpEntry,
   resolveWindowsNode,
+  windowsInteropEnv,
   type InteropProbes,
   type WindowsExecutable,
 } from "../core/windowsHost.ts";
@@ -27,6 +32,8 @@ export const HOST_CONFIG_ENV_KEYS: readonly string[] = [
   "LCEDA_WINDOWS_HOST",
   "LCEDA_CDP_HOST",
   "LCEDA_CDP_PORT",
+  HOST_CDP_PORT_ENV,
+  HOST_CDP_UUID_ENV,
   "LCEDA_CDP_SCAN",
   "LCEDA_BRIDGE_HOST",
   "LCEDA_BRIDGE_PORT_FIRST",
@@ -63,7 +70,8 @@ export interface WindowsClientStatus {
   instances?: number[];
   debugFlagged?: { pid: number; port: number }[];
   managed?: boolean;
-  running?: boolean;
+  port: number | null;
+  dynamic?: boolean;
 }
 
 export type ClientStartDecision = {
@@ -73,39 +81,44 @@ export type ClientStartDecision = {
 };
 
 /**
- * 纯决策：客户端已在目标端口就跑；已在别的端口/没端口就报错而**不杀进程**。
+ * 纯决策：只复用已验证的目标端口或动态端口；不改参数，也不结束已有进程。
  * 这是“未保存工程确认”的工程化表达：只启动，不结束任何用户进程。
  */
 export function decideClientStart(
   status: WindowsClientStatus | null,
   desiredPort: number,
 ): ClientStartDecision {
-  const instances = status?.instances ?? [];
-  const ports = (status?.debugFlagged ?? []).map((item) => item.port).filter((port) => port > 0);
-  if (ports.includes(desiredPort)) {
-    return { action: "skip", reason: `客户端已在 ${desiredPort} 上运行`, runningPort: desiredPort };
+  if (!status) {
+    return { action: "error", reason: "无法确认客户端状态；未启动客户端" };
   }
-  if (instances.length > 0) {
-    if (ports.length > 0) {
-      return {
-        action: "error",
-        reason: `客户端已在运行，调试端口是 ${ports.join("/")}，与目标 ${desiredPort} 不同；请先保存并手动退出客户端再重试（不会自动结束进程）`,
-        runningPort: ports[0],
-      };
-    }
+  const instances = status.instances ?? [];
+  const activePort = status.port;
+  if (isCdpPort(activePort) && (activePort === desiredPort || status.dynamic)) {
     return {
-      action: "error",
-      reason:
-        "客户端已在运行但没有调试端口；请先保存并手动退出客户端，再重试 --start-client（不会自动结束进程）",
+      action: "skip",
+      reason: `复用已验证的客户端端口 ${activePort}`,
+      runningPort: activePort,
     };
   }
-  return { action: "start", reason: `客户端未运行，将在 ${desiredPort} 上启动` };
+  if (instances.length > 0 || status.managed) {
+    const flagged = status.debugFlagged ?? [];
+    const details =
+      flagged.length > 0
+        ? `（调试参数 ${flagged.map(({ port }) => port || "动态").join("/")}，未验证到所需端口）`
+        : "（未验证到调试端口）";
+    return {
+      action: "error",
+      reason: `客户端已在运行${details}；请先保存并手动退出客户端再重试（不会自动结束进程）`,
+    };
+  }
+  return { action: "start", reason: `客户端未运行，请求端口 ${desiredPort || "自动分配"}` };
 }
 
 export interface McpHostPlan {
   node: WindowsExecutable;
   entry: WindowsExecutable;
   childEnv: NodeJS.ProcessEnv;
+  wslEnv?: string;
   warnings: string[];
 }
 
@@ -119,6 +132,9 @@ export function buildMcpHostPlan(
   const env = { ...(options.env ?? process.env) };
   if (options.nodePath) env.LCEDA_WINDOWS_NODE = options.nodePath;
   if (options.scriptPath) env.LCEDA_WINDOWS_MCP = options.scriptPath;
+  if (options.clientPort !== undefined && !isCdpPort(options.clientPort, 0)) {
+    return { plan: null, error: "--port 必须是 0–65535 的整数" };
+  }
   const node = resolveWindowsNode(env, options.probes);
   if (!node) {
     return {
@@ -136,8 +152,21 @@ export function buildMcpHostPlan(
     };
   }
   const windows = resolveWindowsEnvironment(env, options.probes);
+  const configured = options.clientPort;
+  if (configured !== undefined) {
+    windows.env.LCEDA_CDP_PORT = String(configured);
+    windows.env[HOST_CDP_PORT_ENV] = String(configured);
+    delete windows.env[HOST_CDP_UUID_ENV];
+  }
+  const wslEnv = env.WSLENV ?? windows.env.WSLENV;
   return {
-    plan: { node, entry, childEnv: windows.env, warnings: windows.warnings },
+    plan: {
+      node,
+      entry,
+      childEnv: windowsInteropEnv(windows.env, wslEnv),
+      wslEnv,
+      warnings: windows.warnings,
+    },
     error: null,
   };
 }
@@ -147,20 +176,14 @@ function cliEntryOf(plan: McpHostPlan): string | null {
   return plan.entry.winPath.replace(/cli-mcp\.mjs$/i, "cli.mjs");
 }
 
-function parseJsonOutput(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
+function parseJsonOutput(text: string): Record<string, unknown> | null {
   try {
-    return JSON.parse(trimmed);
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
   } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start < 0 || end <= start) return null;
-    try {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    } catch {
-      return null;
-    }
+    return null;
   }
 }
 
@@ -195,113 +218,112 @@ function runWindowsCli(
       child.kill("SIGTERM");
       resolve({ code: 124, stdout, stderr: `${stderr}\n超时（${timeoutMs}ms）` });
     }, timeoutMs);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
     });
     child.once("error", (error) => {
       clearTimeout(timer);
       resolve({ code: 1, stdout, stderr: `${stderr}\n${error.message}` });
     });
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       clearTimeout(timer);
       resolve({ code: code ?? 1, stdout, stderr });
     });
   });
 }
 
-function waitForWindowsCdp(
-  plan: McpHostPlan,
-  port: number,
-  timeoutMs: number,
-): Promise<{ ok: boolean; detail: string }> {
-  const script =
-    "const http=require('http');const p=Number(process.argv[1]);" +
-    "const t0=Date.now();const tryOnce=()=>{const req=http.get({host:'127.0.0.1',port:p,path:'/json/version',timeout:800},r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{try{const j=JSON.parse(b);if(j.Browser&&j['Protocol-Version']){console.log('READY '+j.Browser);process.exit(0)}}catch{}if(Date.now()-t0>t){console.log('TIMEOUT');process.exit(2)}setTimeout(tryOnce,300)})});req.on('error',()=>{if(Date.now()-t0>t){console.log('TIMEOUT');process.exit(2)}setTimeout(tryOnce,300)});req.on('timeout',()=>req.destroy())};const t=" +
-    String(timeoutMs) +
-    ";tryOnce();";
-  return new Promise((resolve) => {
-    const child = spawn(plan.node.wslPath, ["-e", script, String(port)], {
-      env: plan.childEnv,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      resolve({ ok: false, detail: `等待端点超时（${timeoutMs}ms）` });
-    }, timeoutMs + 5_000);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      resolve({ ok: false, detail: error.message });
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      const text = stdout.trim();
-      resolve({
-        ok: code === 0 && text.startsWith("READY"),
-        detail: text || stderr.trim() || `退出码 ${code ?? "unknown"}`,
-      });
-    });
-  });
+interface ClientEndpoint {
+  port: number;
+  uuid: string;
 }
 
-async function ensureClient(plan: McpHostPlan, desiredPort: number, io: Io): Promise<boolean> {
-  const statusRun = await runWindowsCli(plan, ["cdp", "status", "--json"], 30_000);
-  const status =
-    statusRun.code === 0 ? (parseJsonOutput(statusRun.stdout) as WindowsClientStatus | null) : null;
-  if (!status) {
+export async function ensureClient(
+  plan: McpHostPlan,
+  desiredPort: number,
+  io: Io,
+  runCli = runWindowsCli,
+): Promise<ClientEndpoint | null> {
+  const statusRun = await runCli(
+    plan,
+    ["cdp", "status", "--port", String(desiredPort), "--json"],
+    12_000,
+  );
+  const status = statusRun.code === 0 ? parseJsonOutput(statusRun.stdout) : null;
+  if (
+    !status ||
+    !Array.isArray(status.instances) ||
+    !status.instances.every(
+      (pid: unknown) => typeof pid === "number" && Number.isInteger(pid) && pid > 0,
+    ) ||
+    !(status.port === null || isCdpPort(status.port))
+  ) {
     io.err(
-      paint.yellow(`  ! 无法读取客户端状态（cdp status 退出码 ${statusRun.code}）；尝试直接启动`),
+      paint.red(
+        "  无法确认 Windows 客户端状态；未启动客户端。请检查 Windows 侧 lceda-connect 是否已更新。",
+      ),
     );
-    io.err(paint.gray(`    ${(statusRun.stderr || statusRun.stdout).trim().slice(0, 300)}`));
+    const detail = (statusRun.stderr || statusRun.stdout).trim().slice(0, 300);
+    if (detail) io.err(paint.gray(`    ${detail}`));
+    return null;
   }
-  const decision = decideClientStart(status, desiredPort);
+  const flagged = Array.isArray(status.debugFlagged)
+    ? status.debugFlagged.flatMap((row: unknown) => {
+        if (!row || typeof row !== "object" || !("pid" in row) || !("port" in row)) return [];
+        return typeof row.pid === "number" && isCdpPort(row.port, 0)
+          ? [{ pid: row.pid, port: row.port }]
+          : [];
+      })
+    : [];
+  const decision = decideClientStart(
+    {
+      instances: status.instances,
+      debugFlagged: flagged,
+      managed: status.managed === true,
+      port: status.port,
+      dynamic: status.dynamic === true,
+    },
+    desiredPort,
+  );
   if (decision.action === "error") {
     io.err(paint.red(`  ${decision.reason}`));
-    return false;
+    return null;
   }
-  if (decision.action === "skip") {
+  if (decision.runningPort !== undefined) {
+    const uuid = browserUuid(status);
+    if (!uuid) {
+      io.err(paint.red("  已运行的客户端未返回 browser UUID；未启动 MCP。"));
+      return null;
+    }
     io.err(paint.green(`  ${decision.reason}`));
-    return true;
+    return { port: decision.runningPort, uuid };
   }
+
   io.err(paint.gray(`  ${decision.reason}…`));
-  // `lceda-cdp start` 会作为 GUI 的父进程一直存活，不能等它退出；
-  // 发起启动后改用 Windows node 轮询端点（MCP 客户端初始化有 60s 上限）。
-  const cli = cliEntryOf(plan);
-  if (!cli) {
-    io.err(paint.red("  无法定位 Windows 侧 cli.mjs，不能自动启动客户端"));
-    return false;
-  }
-  const starter = spawn(plan.node.wslPath, [cli, "cdp", "start", "--port", String(desiredPort)], {
-    env: plan.childEnv,
-    windowsHide: true,
-    stdio: "ignore",
-  });
-  starter.once("error", (error) => {
-    io.err(paint.yellow(`  ! 启动客户端失败：${error.message}`));
-  });
-  starter.unref();
-  const waited = await waitForWindowsCdp(plan, desiredPort, 45_000);
-  if (!waited.ok) {
-    io.err(paint.red(`  EasyEDA 未在预期时间内就绪：${waited.detail}`));
-    return false;
-  }
-  io.err(
-    paint.green(
-      `  客户端已启动：127.0.0.1:${desiredPort}（${waited.detail.replace(/^READY\s*/, "")}）`,
-    ),
+  // Windows CLI 会脱离启动 GUI，并且只在验证了实际监听端口后返回 JSON。
+  // 超时只结束该 CLI，不结束客户端，也不重试启动。
+  const started = await runCli(
+    plan,
+    ["cdp", "start", "--port", String(desiredPort), "--json"],
+    43_000,
   );
-  return true;
+  const report = parseJsonOutput(started.stdout);
+  const uuid = browserUuid(report);
+  if (started.code !== 0 || report?.ok !== true || !isCdpPort(report.port) || !uuid) {
+    const detail = typeof report?.reason === "string" ? report.reason : started.stderr.trim();
+    io.err(
+      paint.red(`  未验证到 EasyEDA 调试端点：${detail || `退出码 ${started.code}`}；未重试启动。`),
+    );
+    return null;
+  }
+  const note =
+    desiredPort > 0 && report.port !== desiredPort
+      ? `（请求 ${desiredPort}，实际 ${report.port}）`
+      : "";
+  io.err(paint.green(`  客户端已启动：127.0.0.1:${report.port}${note}`));
+  return { port: report.port, uuid };
 }
 
 function envForPrintConfig(plan: McpHostPlan): Record<string, string> {
@@ -311,7 +333,7 @@ function envForPrintConfig(plan: McpHostPlan): Record<string, string> {
     if (value === undefined || value === "") continue;
     picked[key] = value;
   }
-  return picked;
+  return { ...picked, WSLENV: windowsInteropEnv(picked, plan.wslEnv).WSLENV ?? "" };
 }
 
 function printClientConfig(io: Io, plan: McpHostPlan, args: readonly string[]): void {
@@ -349,9 +371,13 @@ export async function runMcpHost(options: McpHostOptions): Promise<number> {
   for (const warning of plan.warnings) io.err(paint.yellow(`  ! ${warning}`));
 
   if (options.startClient) {
-    const port = options.clientPort ?? Number.parseInt(plan.childEnv.LCEDA_CDP_PORT ?? "9222", 10);
-    const desiredPort = Number.isFinite(port) && port > 0 ? port : 9222;
-    if (!(await ensureClient(plan, desiredPort, io))) return 1;
+    const desiredPort = parseCdpPort(plan.childEnv.LCEDA_CDP_PORT, 0) ?? DEFAULT_CDP_PORT;
+    const active = await ensureClient(plan, desiredPort, io);
+    if (!active) return 1;
+    plan.childEnv.LCEDA_CDP_PORT = String(active.port);
+    plan.childEnv[HOST_CDP_PORT_ENV] = String(active.port);
+    plan.childEnv[HOST_CDP_UUID_ENV] = active.uuid;
+    plan.childEnv = windowsInteropEnv(plan.childEnv, plan.wslEnv);
   }
 
   const child = spawn(plan.node.wslPath, [plan.entry.winPath, ...forwardArgs], {

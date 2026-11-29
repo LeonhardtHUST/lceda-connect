@@ -522,6 +522,27 @@ test("discover 只认同时带 Browser 与 Protocol-Version 的返回，uuid 匹
   }
 });
 
+test("host 会话保持实际端口与 UUID，不回退到其它 profile 或扫描候选", async () => {
+  const chosen = await startFakeCdp();
+  const other = await startFakeCdp();
+  try {
+    const env = { LCEDA_HOST_CDP_PORT: String(chosen.port), LCEDA_HOST_CDP_UUID: FAKE_UUID };
+    const records = [{ port: other.port, file: "another/profile", uuid: FAKE_UUID }];
+    const options = { env, records, scan: [other.port, other.port] as const };
+    const output = await discover(DEFAULT_CDP_HOST, options);
+    expect(output.results.map((row) => row.port)).toEqual([chosen.port]);
+    expect(output.usable[0]?.port).toBe(chosen.port);
+    const replaced = await discover(DEFAULT_CDP_HOST, {
+      ...options,
+      env: { ...env, LCEDA_HOST_CDP_UUID: "old-uuid" },
+    });
+    expect(replaced.usable).toEqual([]);
+  } finally {
+    await chosen.close();
+    await other.close();
+  }
+});
+
 test("端到端：discover → Session → Runtime.evaluate，api/ui 两种上下文", async () => {
   const server = await startFakeCdp();
   try {

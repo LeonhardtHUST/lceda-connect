@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { HOST_CDP_PORT_ENV, parseCdpPort } from "./cdpPort.ts";
 import {
   bridgeProbeHost,
   cdpProbeHosts,
@@ -212,7 +213,11 @@ export function loadConfig(
   return {
     cdp: {
       exePath: explicitExe ?? DEFAULT_PRO_EXE,
-      port: overrides.cdp?.port ?? intFromEnv(env.LCEDA_CDP_PORT, DEFAULT_CDP_PORT),
+      port:
+        overrides.cdp?.port ??
+        parseCdpPort(env[HOST_CDP_PORT_ENV], 0) ??
+        parseCdpPort(env.LCEDA_CDP_PORT, 0) ??
+        DEFAULT_CDP_PORT,
       bindHost: LOOPBACK,
       host: cdpHosts[0] ?? LOOPBACK,
       hosts: cdpHosts,
