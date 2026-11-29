@@ -2,7 +2,7 @@
 
 本项目较重要的变更都记在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按 [语义化版本](https://semver.org/lang/zh-CN/) 走。
 
-## [Unreleased]
+## [0.4.3] - 2026-11-29
 
 - 修复 WSL `mcp host --port` 未跨系统传递的问题，并让 `--print-config` 包含必要的 `WSLENV` 映射。
 - `cdp start` 探测到固定端口不可绑定时，启动前退避到 Chromium 动态分配；Windows 上验证端口归属而不是把其它浏览器当成 EasyEDA。
