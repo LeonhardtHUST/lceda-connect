@@ -22,6 +22,7 @@ import { activeDocument, listDocuments, openDocument } from "./docs.ts";
 import { evaluateInContext, planEval } from "./eval.ts";
 import { sendCdpInput } from "./input.ts";
 import { cdpInputActionSchema } from "./inputSchema.ts";
+import { parsePageObservation } from "./pageObservation.ts";
 import { redact } from "./redact.ts";
 import { screenshotToFile } from "./screenshot.ts";
 import { classifyEval } from "./sideEffects.ts";
@@ -448,6 +449,7 @@ export const cdpUiStateTool = defineTool({
   description:
     "只读读取编辑器状态：是否处于历史预览态、是否有可见模态对话框、当前工程与文档类型，" +
     "并给出 writable / blocked 结论（历史预览态或模态框存在时写操作会静默失败，必须先处理）。" +
+    "页面可见性和页面焦点仅供诊断，不代表 Windows 前台。" +
     "前置条件：客户端用 `lceda-connect cdp start` 启动。modal 项带可点句柄；blocked 文案分成" +
     "「安全关闭」与「提交类（勿点）」两栏，不要把提交类按钮当关闭用。",
   input: {
@@ -464,8 +466,15 @@ export const cdpUiStateTool = defineTool({
         index: args.index,
       });
       try {
-        const state = normalizeState(await detectState(board));
-        return { page: board.title, port: board.port, state };
+        const raw = await detectState(board);
+        const state = normalizeState(raw);
+        const pageObservation = parsePageObservation(raw.pageObservation);
+        return {
+          page: board.title,
+          port: board.port,
+          state,
+          ...(pageObservation ? { pageObservation } : {}),
+        };
       } finally {
         board.close();
       }

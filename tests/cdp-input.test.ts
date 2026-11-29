@@ -2,8 +2,9 @@ import vm from "node:vm";
 
 import { expect, test, vi } from "vite-plus/test";
 
+import { CdpError } from "../src/cdp/errors.ts";
 import type { CdpTarget } from "../src/cdp/targets.ts";
-import type { CdpSession } from "../src/cdp/session.ts";
+import { CdpSession } from "../src/cdp/session.ts";
 import {
   INPUT_EDITOR_ORIGINS,
   INPUT_EDITOR_PATH,
@@ -438,7 +439,12 @@ test("双击中间守卫失败时已发出 2 条事件，报 UNCERTAIN 且不继
     4,
   );
   expect(mouseEvents(calls).map((call) => call.params.clickCount)).toEqual([1, 1]);
-  expect((error.details as { dispatched?: number } | undefined)?.dispatched).toBe(2);
+  expect(error.details).toMatchObject({
+    dispatched: 2,
+    stage: "between-clicks",
+    reason: "hit",
+    delivery: "unknown",
+  });
   expect(evaluateCalls(calls)).toHaveLength(2);
 });
 
@@ -531,6 +537,77 @@ test("preflight 守卫失败时零 Input 调用并报 CDP_INPUT_GUARD", async ()
   }
 });
 
+test("端点请求失败、无效页列表和精确 target 消失均未派发，但阶段不同", async () => {
+  const run = () => sendCdpInput(request({ kind: "key", key: "Escape" }));
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockRejectedValue(new TypeError("opaque network error"));
+  try {
+    const failed = await expectCode(run(), "CDP_INPUT_TARGET", 2);
+    expect(failed.details).toEqual({
+      stage: "endpoint",
+      reason: "list-request-failed",
+      delivery: "not-sent",
+    });
+  } finally {
+    fetch.mockRestore();
+  }
+  await withFetch({}, async () => {
+    const failed = await expectCode(run(), "CDP_INPUT_TARGET", 2);
+    expect(failed.details).toMatchObject({ stage: "endpoint", reason: "list-invalid-response" });
+  });
+  await withFetch([], async () => {
+    const failed = await expectCode(run(), "CDP_INPUT_TARGET", 2);
+    expect(failed.details).toEqual({
+      stage: "target-selection",
+      reason: "target-missing",
+      delivery: "not-sent",
+    });
+  });
+});
+
+test("端点已选中但握手失败，不与 renderer 求值超时混淆", async () => {
+  const connect = vi
+    .spyOn(CdpSession, "connect")
+    .mockRejectedValue(new CdpError("CDP_TIMEOUT", "handshake"));
+  try {
+    await withFetch([page()], async () => {
+      const failed = await expectCode(
+        sendCdpInput(request({ kind: "key", key: "Escape" })),
+        "CDP_TIMEOUT",
+        4,
+      );
+      expect(failed.details).toEqual({
+        stage: "connect",
+        reason: "websocket-connect-failed",
+        causeCode: "CDP_TIMEOUT",
+        delivery: "not-sent",
+      });
+    });
+  } finally {
+    connect.mockRestore();
+  }
+});
+
+test("页面求值超时保留低层原因，已连接不等于已发送", async () => {
+  const { session, calls } = fakeSession(() => {
+    throw new CdpError("CDP_TIMEOUT", "private renderer text");
+  });
+  const failed = await expectCode(
+    dispatchCdpInput(session, request({ kind: "key", key: "Escape" })),
+    "CDP_INPUT_GUARD",
+    3,
+  );
+  expect(failed.details).toEqual({
+    stage: "pre-guard",
+    reason: "transport",
+    causeCode: "CDP_TIMEOUT",
+    delivery: "not-sent",
+  });
+  expect(failed.message).not.toContain("private renderer text");
+  expect(inputCalls(calls)).toHaveLength(0);
+});
+
 test("preflight 求值异常、异常返回与错误形状一律 fail closed", async () => {
   const failures: Handler[] = [
     (method) => {
@@ -568,7 +645,12 @@ test("post 守卫失败：Input 已发出，报 UNCERTAIN 且不重放", async (
   expect(keyEvents(calls)).toHaveLength(2);
   expect(keyEvents(calls).filter((call) => call.params.type === "keyDown")).toHaveLength(1);
   expect(evaluateCalls(calls)).toHaveLength(2);
-  expect((error.details as { dispatched?: number } | undefined)?.dispatched).toBe(2);
+  expect(error.details).toMatchObject({
+    dispatched: 2,
+    stage: "post-guard",
+    reason: "document",
+    delivery: "unknown",
+  });
 });
 
 test("post 守卫求值异常同样报 UNCERTAIN，不补发任何事件", async () => {
@@ -647,7 +729,12 @@ test("首条 Input 就失败（0 条 ack）时报 UNCERTAIN，不尝试 release"
     "CDP_INPUT_UNCERTAIN",
     4,
   );
-  expect((error.details as { dispatched?: number } | undefined)?.dispatched).toBe(0);
+  expect(error.details).toMatchObject({
+    dispatched: 0,
+    stage: "dispatch",
+    delivery: "unknown",
+    causeCode: "CDP_ERROR",
+  });
   // press 未被 ack，因此没有可补发的 release；事件只尝试过一次。
   expect(mouseEvents(calls).map((call) => call.params.type)).toEqual(["mousePressed"]);
 });
@@ -941,18 +1028,18 @@ test("所有动作拒绝仍带旧 src 但已导航、未就绪或切为 srcdoc �
       { frameReadyState: "loading" },
       { frameSrcdoc: true },
     ]) {
-      expect(await runGuardOnFakeDom(mode, options)).toEqual({ ok: false, reason: "frame" });
+      expect(await runGuardOnFakeDom(mode, options)).toMatchObject({ ok: false, reason: "frame" });
     }
   }
 });
 
 test("输入守卫拒绝尺寸很小且不含文字的可见模态框", async () => {
   for (const mode of ["click", "key", "text"] as const) {
-    expect(await runGuardOnFakeDom(mode, { modal: true, smallModal: true })).toEqual({
+    expect(await runGuardOnFakeDom(mode, { modal: true, smallModal: true })).toMatchObject({
       ok: false,
       reason: "modal",
     });
-    expect(await runGuardOnFakeDom(mode, { innerModal: true, smallModal: true })).toEqual({
+    expect(await runGuardOnFakeDom(mode, { innerModal: true, smallModal: true })).toMatchObject({
       ok: false,
       reason: "modal",
     });
@@ -961,46 +1048,49 @@ test("输入守卫拒绝尺寸很小且不含文字的可见模态框", async ()
 
 test("守卫表达式在假 DOM 上按 click 命中、内层命中与视口判定", async () => {
   expect(await runGuardOnFakeDom("click")).toEqual({ ok: true });
-  expect(await runGuardOnFakeDom("click", {}, { x: 2000, y: 100 })).toEqual({
+  expect(await runGuardOnFakeDom("click", {}, { x: 2000, y: 100 })).toMatchObject({
     ok: false,
     reason: "viewport",
   });
-  expect(await runGuardOnFakeDom("click", {}, { x: 100, y: 950 })).toEqual({
+  expect(await runGuardOnFakeDom("click", {}, { x: 100, y: 950 })).toMatchObject({
     ok: false,
     reason: "viewport",
   });
-  expect(await runGuardOnFakeDom("click", { hit: "none" })).toEqual({ ok: false, reason: "hit" });
+  expect(await runGuardOnFakeDom("click", { hit: "none" })).toMatchObject({
+    ok: false,
+    reason: "hit",
+  });
   // 内层画布视口尺寸无效 / 坐标超出 clientWidth 都算 viewport。
-  expect(await runGuardOnFakeDom("click", { frameClientWidth: 0 })).toEqual({
+  expect(await runGuardOnFakeDom("click", { frameClientWidth: 0 })).toMatchObject({
     ok: false,
     reason: "viewport",
   });
-  expect(await runGuardOnFakeDom("click", { frameClientWidth: 50 })).toEqual({
+  expect(await runGuardOnFakeDom("click", { frameClientWidth: 50 })).toMatchObject({
     ok: false,
     reason: "viewport",
   });
   // iframe 内没有命中元素，或命中交互控件/弹层，都算 hit。
-  expect(await runGuardOnFakeDom("click", { innerHit: "none" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { innerHit: "none" })).toMatchObject({
     ok: false,
     reason: "hit",
   });
-  expect(await runGuardOnFakeDom("click", { innerHit: "blocked" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { innerHit: "blocked" })).toMatchObject({
     ok: false,
     reason: "hit",
   });
   // 内层普通 DIV 浮层/面板也不算命中，只接受真正的 CANVAS。
-  expect(await runGuardOnFakeDom("click", { innerHit: "panel" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { innerHit: "panel" })).toMatchObject({
     ok: false,
     reason: "hit",
   });
   // 有可见模态弹层时 click 前置守卫直接拒绝；隐藏弹层不算。
-  expect(await runGuardOnFakeDom("click", { modal: true })).toEqual({
+  expect(await runGuardOnFakeDom("click", { modal: true })).toMatchObject({
     ok: false,
     reason: "modal",
   });
   expect(await runGuardOnFakeDom("click", { modalHidden: true })).toEqual({ ok: true });
   // iframe 内的可见弹层同样拒绝。
-  expect(await runGuardOnFakeDom("click", { innerModal: true })).toEqual({
+  expect(await runGuardOnFakeDom("click", { innerModal: true })).toMatchObject({
     ok: false,
     reason: "modal",
   });
@@ -1010,23 +1100,26 @@ test("守卫表达式在假 DOM 上按 key/text 检查焦点与可编辑状态",
   expect(await runGuardOnFakeDom("key", { innerActive: { tagName: "BODY" } })).toEqual({
     ok: true,
   });
-  expect(await runGuardOnFakeDom("key", { outerActive: "elsewhere" })).toEqual({
+  expect(await runGuardOnFakeDom("key", { outerActive: "elsewhere" })).toMatchObject({
     ok: false,
     reason: "focus",
   });
-  expect(await runGuardOnFakeDom("key", { innerActive: { tagName: "INPUT" } })).toEqual({
+  expect(await runGuardOnFakeDom("key", { innerActive: { tagName: "INPUT" } })).toMatchObject({
     ok: false,
     reason: "editable",
   });
   // key 也受模态弹层门禁，包括 iframe 内弹层。
-  expect(await runGuardOnFakeDom("key", { modal: true })).toEqual({ ok: false, reason: "modal" });
-  expect(await runGuardOnFakeDom("key", { innerModal: true })).toEqual({
+  expect(await runGuardOnFakeDom("key", { modal: true })).toMatchObject({
+    ok: false,
+    reason: "modal",
+  });
+  expect(await runGuardOnFakeDom("key", { innerModal: true })).toMatchObject({
     ok: false,
     reason: "modal",
   });
   expect(
     await runGuardOnFakeDom("key", { innerActive: { tagName: "CANVAS", inert: true } }),
-  ).toEqual({ ok: false, reason: "focus" });
+  ).toMatchObject({ ok: false, reason: "focus" });
 
   // text 只接受普通文本输入控件，且必须可用。
   for (const type of ["text", "search", "tel", "url", "email", "number"]) {
@@ -1039,23 +1132,23 @@ test("守卫表达式在假 DOM 上按 key/text 检查焦点与可编辑状态",
     expect(
       await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", type } }),
       type,
-    ).toEqual({ ok: false, reason: "editable" });
+    ).toMatchObject({ ok: false, reason: "editable" });
   }
   expect(
     await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", disabled: true } }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(
     await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", readOnly: true } }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(
     await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", hidden: true } }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(
     await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", ariaDisabled: true } }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(
     await runGuardOnFakeDom("text", { innerActive: { tagName: "INPUT", inert: true } }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(await runGuardOnFakeDom("text", { innerActive: { tagName: "TEXTAREA" } })).toEqual({
     ok: true,
   });
@@ -1063,13 +1156,13 @@ test("守卫表达式在假 DOM 上按 key/text 检查焦点与可编辑状态",
     await runGuardOnFakeDom("text", {
       innerActive: { tagName: "TEXTAREA", disabled: true },
     }),
-  ).toEqual({ ok: false, reason: "editable" });
+  ).toMatchObject({ ok: false, reason: "editable" });
   expect(
     await runGuardOnFakeDom("text", {
       innerActive: { tagName: "DIV", isContentEditable: true },
     }),
   ).toEqual({ ok: true });
-  expect(await runGuardOnFakeDom("text", { innerActive: { tagName: "BODY" } })).toEqual({
+  expect(await runGuardOnFakeDom("text", { innerActive: { tagName: "BODY" } })).toMatchObject({
     ok: false,
     reason: "editable",
   });
@@ -1090,28 +1183,28 @@ test("await 期间弹层/readyState 变化：pre 守卫在 API 返回后复查�
       mode === "text"
         ? { modalAfterAwait: true, innerActive: { tagName: "INPUT", isContentEditable: false } }
         : { modalAfterAwait: true };
-    expect(await runGuardOnFakeDom(mode, options), mode).toEqual({
+    expect(await runGuardOnFakeDom(mode, options), mode).toMatchObject({
       ok: false,
       reason: "modal",
     });
   }
   // readyState 也必须在 await 后复查。
-  expect(await runGuardOnFakeDom("click", { readyStateAfterAwait: "interactive" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { readyStateAfterAwait: "interactive" })).toMatchObject({
     ok: false,
     reason: "ui",
   });
 });
 
 test("守卫表达式校验活动文档：pcb uuid、document uuid/type、project 归属与二次 location", async () => {
-  expect(await runGuardOnFakeDom("click", { pcbUuid: "f".repeat(16) })).toEqual({
+  expect(await runGuardOnFakeDom("click", { pcbUuid: "f".repeat(16) })).toMatchObject({
     ok: false,
     reason: "document",
   });
-  expect(await runGuardOnFakeDom("click", { docUuid: "f".repeat(16) })).toEqual({
+  expect(await runGuardOnFakeDom("click", { docUuid: "f".repeat(16) })).toMatchObject({
     ok: false,
     reason: "document",
   });
-  expect(await runGuardOnFakeDom("click", { documentType: 2 })).toEqual({
+  expect(await runGuardOnFakeDom("click", { documentType: 2 })).toMatchObject({
     ok: false,
     reason: "document",
   });
@@ -1120,7 +1213,7 @@ test("守卫表达式校验活动文档：pcb uuid、document uuid/type、projec
       pcbParentProjectUuid: "a".repeat(16),
       docParentProjectUuid: "b".repeat(16),
     }),
-  ).toEqual({ ok: false, reason: "document" });
+  ).toMatchObject({ ok: false, reason: "document" });
   expect(
     await runGuardOnFakeDom("click", {
       pcbParentProjectUuid: "a".repeat(16),
@@ -1128,48 +1221,70 @@ test("守卫表达式校验活动文档：pcb uuid、document uuid/type、projec
     }),
   ).toEqual({ ok: true });
   // 两个 API await 完成后再次核对 location，中途跳转必须拒绝。
-  expect(await runGuardOnFakeDom("click", { driftLocation: true })).toEqual({
+  expect(await runGuardOnFakeDom("click", { driftLocation: true })).toMatchObject({
     ok: false,
     reason: "location",
   });
 });
 
 test("守卫表达式拒绝错误来源、UI 外壳、iframe 与缺失/异常的编辑器 API", async () => {
-  expect(await runGuardOnFakeDom("click", { origin: "https://evil.test" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { origin: "https://evil.test" })).toMatchObject({
     ok: false,
     reason: "location",
   });
-  expect(await runGuardOnFakeDom("click", { pathname: "/editor2" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { pathname: "/editor2" })).toMatchObject({
     ok: false,
     reason: "location",
   });
-  expect(await runGuardOnFakeDom("click", { readyState: "loading" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { readyState: "loading" })).toMatchObject({
     ok: false,
     reason: "ui",
   });
-  expect(await runGuardOnFakeDom("click", { markerCount: 1 })).toEqual({ ok: false, reason: "ui" });
-  expect(await runGuardOnFakeDom("click", { frameCount: 2 })).toEqual({
+  expect(await runGuardOnFakeDom("click", { markerCount: 1 })).toMatchObject({
+    ok: false,
+    reason: "ui",
+  });
+  expect(await runGuardOnFakeDom("click", { frameCount: 2 })).toMatchObject({
     ok: false,
     reason: "frame",
   });
-  expect(await runGuardOnFakeDom("click", { frameSrc: "https://evil.test/editframe" })).toEqual({
+  expect(
+    await runGuardOnFakeDom("click", { frameSrc: "https://evil.test/editframe" }),
+  ).toMatchObject({
     ok: false,
     reason: "frame",
   });
-  expect(await runGuardOnFakeDom("click", { api: "missing" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { api: "missing" })).toMatchObject({
     ok: false,
     reason: "api",
   });
-  expect(await runGuardOnFakeDom("click", { missingApi: "pcb" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { missingApi: "pcb" })).toMatchObject({
     ok: false,
     reason: "api",
   });
-  expect(await runGuardOnFakeDom("click", { missingApi: "select" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { missingApi: "select" })).toMatchObject({
     ok: false,
     reason: "api",
   });
-  expect(await runGuardOnFakeDom("click", { api: "throws" })).toEqual({
+  expect(await runGuardOnFakeDom("click", { api: "throws" })).toMatchObject({
     ok: false,
     reason: "error",
+  });
+});
+
+test("页面 hidden/DOM focus 诊断不参与放行，也不能掩盖模态", async () => {
+  const evaluate = async (modal: boolean) => {
+    const sandbox = guardSandbox({ modal });
+    Object.assign(sandbox.document as object, { visibilityState: "hidden", hasFocus: () => true });
+    return vm.runInNewContext(
+      inputGuardExpression({ mode: "click", documentUuid: DOC_UUID, x: 100, y: 100 }),
+      sandbox,
+    );
+  };
+  expect(await evaluate(false)).toEqual({ ok: true });
+  expect(await evaluate(true)).toEqual({
+    ok: false,
+    reason: "modal",
+    pageObservation: { visibility: "hidden", documentHasFocus: true },
   });
 });

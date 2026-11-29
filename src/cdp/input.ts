@@ -1,6 +1,11 @@
 import { ToolError } from "../mcp/types.ts";
 import { DEFAULT_CDP_HOST } from "./discover.ts";
 import { CdpError } from "./errors.ts";
+import {
+  PAGE_OBSERVATION_JS,
+  parsePageObservation,
+  type PageObservation,
+} from "./pageObservation.ts";
 import { CdpSession } from "./session.ts";
 import type { CdpTarget } from "./targets.ts";
 import { UI_SHELL_MARKERS, UI_SHELL_MIN_MARKERS } from "./uiShell.ts";
@@ -133,9 +138,9 @@ const GUARD_MESSAGES: Readonly<Record<string, string>> = {
   frame: "编辑画布 iframe 不是唯一的同源目标",
   viewport: "点击坐标不在可见画布范围内",
   hit: "点击坐标未命中编辑画布",
-  focus: "键盘焦点不在编辑画布内",
+  focus: "页面内焦点不在编辑画布内（未检查 Windows 前台）",
   editable: "焦点控件的可编辑状态不适合该输入",
-  transport: "守卫求值没有响应",
+  transport: "无法取得目标页面的守卫求值结果",
   exception: "守卫求值抛异常",
   error: "守卫求值异常",
   unknown: "守卫结果形状不合法",
@@ -158,45 +163,129 @@ const ACTIVE_REQUESTS = new Set<string>();
 /** 同一 session 对象上不允许两个 dispatchCdpInput 并发。 */
 const ACTIVE_SESSIONS = new WeakSet<object>();
 
-function invalid(message: string): never {
-  throw new CdpError("CDP_INPUT_INVALID", message, { exitCode: 2 });
+type GuardStage = "pre-guard" | "between-clicks" | "post-guard";
+
+function noInput(stage: string, reason: string) {
+  return { stage, reason, delivery: "not-sent" } as const;
 }
 
-function targetError(message: string): never {
-  throw new CdpError("CDP_INPUT_TARGET", message, { exitCode: 2 });
+function invalid(message: string): never {
+  throw new CdpError("CDP_INPUT_INVALID", message, {
+    exitCode: 2,
+    details: noInput("request", "invalid-request"),
+  });
+}
+
+function targetError(message: string, reason = "invalid-target"): never {
+  throw new CdpError("CDP_INPUT_TARGET", `${message}；本次未发送输入。`, {
+    exitCode: 2,
+    details: noInput("target-selection", reason),
+  });
+}
+
+function endpointError(message: string, reason: string, cause?: unknown): never {
+  throw new CdpError("CDP_INPUT_TARGET", `${message}；本次未发送输入。`, {
+    exitCode: 2,
+    details: noInput("endpoint", reason),
+    cause,
+  });
 }
 
 function cancelled(): ToolError {
   return new ToolError("CANCELLED", "CDP 输入已取消");
 }
 
-function uncertain(request: CdpInputRequest, dispatched: number, cause: unknown): CdpError {
+/** 只发布固定协议码，不透传 transport 或 renderer 的任意错误字段。 */
+function diagnosticCause(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  switch (code) {
+    case "CDP_TIMEOUT":
+    case "CDP_PROTOCOL":
+    case "CDP_ERROR":
+    case "WS_ERROR":
+    case "WS_CLOSED":
+    case "WS_PROTOCOL":
+    case "CANCELLED":
+      return code;
+    default:
+      return "unknown";
+  }
+}
+
+function uncertain(
+  request: CdpInputRequest,
+  dispatched: number,
+  stage: Exclude<GuardStage, "pre-guard"> | "dispatch",
+  cause: unknown,
+): CdpError {
+  // 只有本地生成的守卫错误携带结构化字段；不能把派发协议错误的 details 透传。
+  const diagnosis =
+    cause instanceof InputGuardError
+      ? cause.diagnosis
+      : {
+          reason: stage === "dispatch" ? "event-unconfirmed" : "guard-unconfirmed",
+          causeCode: diagnosticCause(cause),
+        };
+  const location =
+    stage === "dispatch"
+      ? "派发阶段"
+      : stage === "between-clicks"
+        ? "双击中途复检"
+        : "派发后身份复检";
   return new CdpError(
     "CDP_INPUT_UNCERTAIN",
-    "输入事件已发出，但无法确认协议完整性或编辑器是否仍为同一文档；结果未知，请勿直接重试。",
+    `${location}未通过：已尝试发送输入（CDP 已确认 ${dispatched} 条），实际结果未知；先回读，不要重试。`,
     {
       exitCode: 4,
-      details: { target: request.target, documentUuid: request.documentUuid, dispatched },
+      details: {
+        ...diagnosis,
+        target: request.target,
+        documentUuid: request.documentUuid,
+        dispatched,
+        stage,
+        delivery: "unknown",
+      },
       cause,
     },
   );
 }
 
 function isCancelled(error: unknown): boolean {
-  return (
-    error !== null &&
-    typeof error === "object" &&
-    (error as { code?: unknown }).code === "CANCELLED"
-  );
+  return diagnosticCause(error) === "CANCELLED";
 }
 
-function guardError(reason: string): CdpError {
-  const known = Object.hasOwn(GUARD_MESSAGES, reason);
-  const message = known ? (GUARD_MESSAGES[reason] ?? "守卫结果形状不合法") : "守卫结果形状不合法";
-  return new CdpError("CDP_INPUT_GUARD", `调度前守卫拒绝：${message}`, {
-    exitCode: 3,
-    details: { reason: known ? reason : "unknown" },
-  });
+class InputGuardError extends CdpError {
+  readonly diagnosis: Pick<GuardFailure, "reason" | "causeCode" | "pageObservation">;
+
+  constructor(failure: GuardFailure, stage: GuardStage) {
+    const { causeCode, pageObservation } = failure;
+    const reason = Object.hasOwn(GUARD_MESSAGES, failure.reason) ? failure.reason : "unknown";
+    const prefix = stage === "pre-guard" ? "调度前守卫未通过" : "身份或输入守卫未通过";
+    const message =
+      reason === "transport" && causeCode === "CDP_TIMEOUT"
+        ? "目标页面没有在时限内完成守卫求值；不等于调试端口失联"
+        : GUARD_MESSAGES[reason];
+    const observed =
+      pageObservation?.visibility === "hidden" ? "；页面报告 hidden（不是 Win32 前台判据）" : "";
+    const diagnosis = {
+      reason,
+      ...(causeCode ? { causeCode } : {}),
+      ...(pageObservation ? { pageObservation } : {}),
+    };
+    super(
+      "CDP_INPUT_GUARD",
+      `${prefix}：${message}${observed}${stage === "pre-guard" ? "；本次未发送输入。" : "。"}`,
+      {
+        exitCode: 3,
+        details: {
+          ...diagnosis,
+          stage,
+          ...(stage === "pre-guard" ? { delivery: "not-sent" } : {}),
+        },
+      },
+    );
+    this.diagnosis = diagnosis;
+  }
 }
 
 /**
@@ -216,6 +305,7 @@ export function validateCdpInputRequest(request: unknown): void {
       "定向输入是写操作，确认影响后以 confirm: true 重新调用。",
       {
         exitCode: 3,
+        details: noInput("request", "confirmation-required"),
       },
     );
   }
@@ -309,7 +399,10 @@ export function selectInputTarget(
     (item): item is CdpTarget => item !== null && typeof item === "object" && item.id === target,
   );
   if (matches.length !== 1) {
-    targetError(`指定 target 的命中数=${matches.length}（期望恰好 1）`);
+    targetError(
+      `指定 target 的命中数=${matches.length}（期望恰好 1）`,
+      matches.length === 0 ? "target-missing" : "target-ambiguous",
+    );
   }
   const page = matches[0];
   if (!page) targetError("指定 target 不存在");
@@ -467,7 +560,10 @@ export function inputGuardExpression(options: CdpInputGuardOptions): string {
           : GUARD_IDENTITY_BLOCK;
   return String.raw`(async () => {
   const want = ${want};
-  const fail = (reason) => ({ ok: false, reason });
+  const fail = (reason) => {
+    const pageObservation = ${PAGE_OBSERVATION_JS};
+    return pageObservation ? { ok: false, reason, pageObservation } : { ok: false, reason };
+  };
   const hasVisibleModal = (doc) => {
     if (!doc) return false;
     const nodes = Array.from(doc.querySelectorAll(want.modalSelector));
@@ -554,9 +650,14 @@ export async function dispatchCdpInput(
   const action = normalizeInputRequest(request);
   if (signal?.aborted) throw cancelled();
   if (ACTIVE_SESSIONS.has(session)) {
-    throw new CdpError("CDP_INPUT_GUARD", "同一 CDP 会话上已有输入操作在进行，已拒绝并发。", {
-      exitCode: 3,
-    });
+    throw new CdpError(
+      "CDP_INPUT_GUARD",
+      "同一 CDP 会话上已有输入操作在进行，已拒绝并发；本次未发送输入。",
+      {
+        exitCode: 3,
+        details: noInput("request", "concurrent-input"),
+      },
+    );
   }
   ACTIVE_SESSIONS.add(session);
   try {
@@ -569,11 +670,12 @@ export async function dispatchCdpInput(
       }),
       signal,
     );
-    if (!pre.ok) throw guardError(pre.reason);
+    if (!pre.ok) throw new InputGuardError(pre, "pre-guard");
 
     if (signal?.aborted) throw cancelled();
     let dispatched = 0;
     let attempted = false;
+    let stage: "dispatch" | "between-clicks" = "dispatch";
     const send = async (event: InputEvent): Promise<void> => {
       if (signal?.aborted) throw cancelled();
       attempted = true;
@@ -593,6 +695,7 @@ export async function dispatchCdpInput(
         await sendAll(clickPair(action, 1));
         if (action.clickCount === 2) {
           // 第一次点击可能改变命中物（如打开菜单），第二对之前必须重新校验。
+          stage = "between-clicks";
           const recheck = await runGuard(
             session,
             inputGuardExpression({
@@ -603,7 +706,8 @@ export async function dispatchCdpInput(
             }),
             signal,
           );
-          if (!recheck.ok) throw guardError(recheck.reason);
+          if (!recheck.ok) throw new InputGuardError(recheck, "between-clicks");
+          stage = "dispatch";
           await sendAll(clickPair(action, 2));
         }
       } else if (action.kind === "key") {
@@ -614,7 +718,7 @@ export async function dispatchCdpInput(
     } catch (error) {
       // 走到这里说明至少尝试过一条 Input；即使一条都没被 ack，也不能断言页面未收到。
       if (!attempted) throw error;
-      throw uncertain(request, dispatched, error);
+      throw uncertain(request, dispatched, stage, error);
     }
 
     try {
@@ -623,9 +727,9 @@ export async function dispatchCdpInput(
         inputGuardExpression({ mode: "identity", documentUuid: request.documentUuid }),
         signal,
       );
-      if (!post.ok) throw guardError(post.reason);
+      if (!post.ok) throw new InputGuardError(post, "post-guard");
     } catch (error) {
-      throw uncertain(request, dispatched, error);
+      throw uncertain(request, dispatched, "post-guard", error);
     }
 
     return {
@@ -656,9 +760,14 @@ export async function sendCdpInput(
   if (signal?.aborted) throw cancelled();
   const key = `${request.port}:${request.target}`;
   if (ACTIVE_REQUESTS.has(key)) {
-    throw new CdpError("CDP_INPUT_GUARD", "同一端口与 target 上已有输入操作在进行，已拒绝并发。", {
-      exitCode: 3,
-    });
+    throw new CdpError(
+      "CDP_INPUT_GUARD",
+      "同一端口与 target 上已有输入操作在进行，已拒绝并发；本次未发送输入。",
+      {
+        exitCode: 3,
+        details: noInput("request", "concurrent-input"),
+      },
+    );
   }
   ACTIVE_REQUESTS.add(key);
   let session: CdpSession | null = null;
@@ -666,7 +775,23 @@ export async function sendCdpInput(
     const targets = await fetchInputTargets(request.port, signal);
     const wsUrl = selectInputTarget(targets, request.port, request.target);
     if (signal?.aborted) throw cancelled();
-    session = await CdpSession.connect(wsUrl, { signal });
+    try {
+      session = await CdpSession.connect(wsUrl, { signal });
+    } catch (error) {
+      if (isCancelled(error) || !(error instanceof CdpError)) throw error;
+      throw new CdpError(
+        error.code,
+        "已找到目标页面，但无法建立页面 CDP WebSocket；本次未发送输入。",
+        {
+          exitCode: error.exitCode,
+          details: {
+            ...noInput("connect", "websocket-connect-failed"),
+            causeCode: diagnosticCause(error),
+          },
+          cause: error,
+        },
+      );
+    }
     return await dispatchCdpInput(session, request, signal);
   } finally {
     ACTIVE_REQUESTS.delete(key);
@@ -685,27 +810,27 @@ async function fetchInputTargets(port: number, signal?: AbortSignal): Promise<Cd
     });
   } catch (error) {
     if (signal?.aborted) throw cancelled();
-    throw new CdpError("CDP_INPUT_TARGET", `无法读取 ${INPUT_HOST}:${port} 的 CDP 页面列表`, {
-      exitCode: 2,
-      cause: error,
-    });
+    endpointError(
+      `无法读取 ${INPUT_HOST}:${port} 的 CDP 页面列表`,
+      timeout.aborted ? "list-timeout" : "list-request-failed",
+      error,
+    );
   }
   if (!response.ok) {
-    throw new CdpError("CDP_INPUT_TARGET", `CDP 页面列表返回 HTTP ${response.status}`, {
-      exitCode: 2,
-    });
+    endpointError(`CDP 页面列表返回 HTTP ${response.status}`, "list-http-error");
   }
   let payload: unknown;
   try {
     payload = await response.json();
   } catch (error) {
     if (signal?.aborted) throw cancelled();
-    throw new CdpError("CDP_INPUT_TARGET", "CDP 页面列表不是 JSON", {
-      exitCode: 2,
-      cause: error,
-    });
+    endpointError(
+      timeout.aborted ? "读取 CDP 页面列表超时" : "无法解析 CDP 页面列表 JSON",
+      timeout.aborted ? "list-timeout" : "list-invalid-response",
+      error,
+    );
   }
-  if (!Array.isArray(payload)) throw targetError("CDP 页面列表不是数组");
+  if (!Array.isArray(payload)) endpointError("CDP 页面列表不是数组", "list-invalid-response");
   return payload.filter(
     (item): item is CdpTarget => item !== null && typeof item === "object" && !Array.isArray(item),
   );
@@ -757,7 +882,13 @@ function textEvent(action: NormalizedText): InputEvent {
   return { method: "Input.insertText", params: { text: action.text } };
 }
 
-type GuardVerdict = { ok: true } | { ok: false; reason: string };
+type GuardFailure = {
+  ok: false;
+  reason: string;
+  causeCode?: string;
+  pageObservation?: PageObservation;
+};
+type GuardVerdict = { ok: true } | GuardFailure;
 
 async function runGuard(
   session: Pick<CdpSession, "call">,
@@ -779,7 +910,7 @@ async function runGuard(
         });
   } catch (error) {
     if (isCancelled(error)) throw error;
-    return { ok: false, reason: "transport" };
+    return { ok: false, reason: "transport", causeCode: diagnosticCause(error) };
   }
   if (reply?.exceptionDetails !== undefined && reply.exceptionDetails !== null) {
     return { ok: false, reason: "exception" };
@@ -788,10 +919,14 @@ async function runGuard(
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return { ok: false, reason: "unknown" };
   }
-  const shaped = value as { ok?: unknown; reason?: unknown };
+  const shaped = value as { ok?: unknown; reason?: unknown; pageObservation?: unknown };
   if (shaped.ok === true) return { ok: true };
   if (shaped.ok === false && typeof shaped.reason === "string" && shaped.reason !== "") {
-    return { ok: false, reason: shaped.reason.slice(0, 40) };
+    return {
+      ok: false,
+      reason: shaped.reason.slice(0, 40),
+      pageObservation: parsePageObservation(shaped.pageObservation),
+    };
   }
   return { ok: false, reason: "unknown" };
 }

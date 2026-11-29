@@ -101,6 +101,7 @@ interface FakeCdpOptions {
   uiMarkers?: string[];
   /** 供定向输入走真实回环 HTTP/WS；仍然不运行任何客户端。 */
   inputMethods?: string[];
+  inputGuardFailure?: unknown;
 }
 
 const INPUT_TEST_TARGET = "C".repeat(32);
@@ -142,6 +143,22 @@ function evaluateReply(
   }
   if (expression.includes("document.title")) {
     return { id, result: { result: { type: "string", value: "Fake EDA" } } };
+  }
+  if (expression.includes("out.pageObservation")) {
+    return {
+      id,
+      result: {
+        result: {
+          type: "string",
+          value: JSON.stringify({
+            history_preview: false,
+            modals: [],
+            docType: 3,
+            pageObservation: { visibility: "hidden", documentHasFocus: true },
+          }),
+        },
+      },
+    };
   }
   if (expression.includes("getAllNets")) {
     return { id, result: { result: { type: "string", value: '[{"name":"GND"}]' } } };
@@ -255,7 +272,9 @@ async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCdpServer
         if (options.inputMethods) {
           options.inputMethods.push(request2.method);
           const result =
-            request2.method === "Runtime.evaluate" ? { result: { value: { ok: true } } } : {};
+            request2.method === "Runtime.evaluate"
+              ? { result: { value: options.inputGuardFailure ?? { ok: true } } }
+              : {};
           sendText(JSON.stringify({ id: request2.id, result }));
           continue;
         }
@@ -1136,7 +1155,8 @@ test("cdp input：帮助可用，缺确认及歧义参数在连接前被拒绝",
 
 test("定向输入通过真实回环传输接上 CLI 和 MCP，不激活窗口", async () => {
   const methods: string[] = [];
-  const fake = await startFakeCdp({ inputMethods: methods });
+  const fakeOptions: FakeCdpOptions = { inputMethods: methods };
+  const fake = await startFakeCdp(fakeOptions);
   const server = createServer({ tools: cdpTools, env: {} });
   const client = new Client({ name: "input-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -1192,6 +1212,77 @@ test("定向输入通过真实回环传输接上 CLI 和 MCP，不激活窗口",
     expect(accepted.isError).not.toBe(true);
     expect(JSON.stringify(accepted.content)).toContain("protocol-acknowledged");
     expect(methods).toEqual([...keyMethods, ...keyMethods]);
+
+    // 同一个假回环服务分别走 CLI 和 MCP；诊断不能多派发事件或把任意页面字段回显。
+    fakeOptions.inputGuardFailure = {
+      ok: false,
+      reason: "focus",
+      pageObservation: {
+        visibility: "hidden",
+        documentHasFocus: true,
+        foreground: false,
+        text: "private fixture",
+      },
+    };
+    const diagnostic = {
+      error: "CDP_INPUT_GUARD",
+      details: {
+        stage: "pre-guard",
+        reason: "focus",
+        delivery: "not-sent",
+        pageObservation: { visibility: "hidden", documentHasFocus: true },
+      },
+    };
+    const rejected = await client.callTool({
+      name: "cdp_input",
+      arguments: { ...args, confirm: true },
+    });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.structuredContent).toMatchObject(diagnostic);
+    expect(JSON.stringify(rejected)).not.toContain("private fixture");
+    const failedIo = createMemoryIo();
+    const rc = await runCdpClientCommand(
+      [
+        "input",
+        "key",
+        "--port",
+        String(fake.port),
+        "--target",
+        INPUT_TEST_TARGET,
+        "--document",
+        INPUT_TEST_DOCUMENT,
+        "--key",
+        "Escape",
+        "--confirm",
+        "--json",
+      ],
+      failedIo,
+      {},
+    );
+    expect(rc).toBe(3);
+    expect(JSON.parse(failedIo.lines.join("\n"))).toMatchObject(diagnostic);
+    expect(methods).toEqual([...keyMethods, ...keyMethods, "Runtime.evaluate", "Runtime.evaluate"]);
+  } finally {
+    await client.close();
+    await server.close();
+    await fake.close();
+  }
+});
+
+test("cdp_ui_state 附带页面观测但不改变原 writable 判定", async () => {
+  const fake = await startFakeCdp();
+  const server = createServer({ tools: cdpTools, env: {} });
+  const client = new Client({ name: "ui-state-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const reply = await client.callTool({ name: "cdp_ui_state", arguments: { port: fake.port } });
+    expect(reply.isError).not.toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      state: { writable: true, blocked: [] },
+      pageObservation: { visibility: "hidden", documentHasFocus: true },
+    });
+    expect(reply.structuredContent).not.toHaveProperty("pageObservation.nativeForeground");
   } finally {
     await client.close();
     await server.close();

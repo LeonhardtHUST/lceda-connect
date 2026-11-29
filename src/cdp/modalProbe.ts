@@ -1,3 +1,5 @@
+import { PAGE_OBSERVATION_JS } from "./pageObservation.ts";
+
 /**
  * 编辑器状态探针（历史预览态 / 模态框句柄 / 工程与文档信息）的 JS 载荷。
  *
@@ -236,6 +238,7 @@ export const DETECT_JS =
   } catch (e) {}
   out.project = project;
   out.docType = docType;
+  out.pageObservation = ${PAGE_OBSERVATION_JS};
   return JSON.stringify(out);
 })()
 `;
