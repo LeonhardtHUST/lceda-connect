@@ -78,7 +78,7 @@ MCP 进程和 EasyEDA 是否在同一网络命名空间，决定在线工具能�
 
 `mcp host --print-config` 会打印可直接粘贴的配置。实测边界：Windows 上只绑 `127.0.0.1` 的服务，WSL NAT 里**连不上**（即使走宿主 IP）；跨 OS 必须绑 WSL 虚拟网卡地址或 `0.0.0.0`（后者暴露 LAN，不推荐）。细节与实测数据见 [docs/transports.md](docs/transports.md)。
 
-### 2. Codex
+### 2. Codex (Codex CLI / ChatGPT Desktop)
 
 Codex CLI 支持直接添加 stdio MCP。`--` 后面的内容原样传给服务器：
 
@@ -103,11 +103,7 @@ args = ["-y", "lceda-connect", "mcp"]
 
 CLI 与 TOML 选一种方式配置同名服务即可。不要把 `LCEDA_BRIDGE_TOKEN` 写进项目文件。
 
-### 3. Codex Desktop (ChatGPT Desktop)
-
-配置方式与上一节相同：在 MCP 设置添加本地 stdio 服务，或编辑 `~/.codex/config.toml`。
-
-### 4. DeepSeek Harness
+### 3. DeepSeek Harness
 
 在 DeepSeek Harness Desktop / Web 的设置中打开 MCP 管理，新增服务：名称 `lceda`，Transport `stdio`，Command `npx`，Args 一行一个：
 
@@ -131,7 +127,7 @@ args:
 
 保存后查看连接状态，并调用 `mcp__lceda__lceda_info`。如果通过组合文件配置而非界面操作，见[配置进阶](docs/quickstart.md)。
 
-### 5. Claude Code
+### 4. Claude Code
 
 Claude Code 的 stdio MCP 使用 `claude mcp add`：
 
