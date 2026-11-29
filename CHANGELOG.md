@@ -2,6 +2,11 @@
 
 本项目较重要的变更都记在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按 [语义化版本](https://semver.org/lang/zh-CN/) 走。
 
+## [0.4.4] - 2026-11-29
+
+- `cdp input` / `cdp_input` 区分端点探测、目标匹配、WebSocket 握手、派发前守卫和派发后结果未知；保留已有错误码和退出码，错误详情说明是否已尝试发送。结果未知时先回读，不自动重试。
+- `cdp_ui_state` 新增页面可见性和 DOM 焦点观测，不把它们当成 Windows 前台证据。既有输入门禁与客户端启动参数不变。
+
 ## [0.4.3] - 2026-11-29
 
 - 修复 WSL `mcp host --port` 未跨系统传递的问题，并让 `--print-config` 包含必要的 `WSLENV` 映射。
