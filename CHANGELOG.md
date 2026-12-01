@@ -2,6 +2,10 @@
 
 本项目较重要的变更都记在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按 [语义化版本](https://semver.org/lang/zh-CN/) 走。
 
+## [0.4.5] - 2026-12-01
+
+- `cdp input` / `cdp_input` 不再把类名含 `modal` / `dialog` 的普通控件当成打开的模态框：守卫只识别原生 `dialog[open]`、ARIA 对话框语义和完整的 `lc_modal` 容器类，避免前台也拒发输入。确认位、文档身份、派发前后复查与结果未知不重发均保持不变。
+
 ## [0.4.4] - 2026-11-29
 
 - `cdp input` / `cdp_input` 区分端点探测、目标匹配、WebSocket 握手、派发前守卫和派发后结果未知；保留已有错误码和退出码，错误详情说明是否已尝试发送。结果未知时先回读，不自动重试。
