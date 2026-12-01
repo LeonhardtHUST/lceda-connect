@@ -858,6 +858,8 @@ interface GuardDomOptions {
     | '[role="alertdialog"]'
     | '[aria-modal="true"]';
   modalOffscreen?: boolean;
+  modalDisplayNone?: boolean;
+  pageHidden?: boolean;
   frameClientWidth?: number;
   frameClientHeight?: number;
   width?: number;
@@ -896,7 +898,13 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
         );
       }),
     getAttribute: (name: string) => (name === "class" ? (options.modalClass ?? null) : null),
-    checkVisibility: () => options.modalHidden !== true,
+    // 真机实测：页面 hidden 时 checkVisibility 对整页恒为 false。
+    checkVisibility: () => options.modalHidden !== true && options.pageHidden !== true,
+    style: {
+      display: options.modalDisplayNone === true ? "none" : "block",
+      visibility: "visible",
+      opacity: "1",
+    },
     getBoundingClientRect: () => ({
       left: modalLeft,
       top: 0,
@@ -927,7 +935,8 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
   const innerDocument = {
     URL: options.frameUrl ?? "https://pro.lceda.cn/editframe",
     readyState: options.frameReadyState ?? "complete",
-    visibilityState: "visible",
+    // iframe 的可见性跟随顶层页面；最小化/遮挡时同样为 hidden。
+    visibilityState: options.pageHidden === true ? "hidden" : "visible",
     activeElement: innerActive,
     body: innerBody,
     elementFromPoint: () => innerHit,
@@ -962,7 +971,7 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
     href: "https://pro.lceda.cn/editor",
   };
   const document = {
-    visibilityState: "visible",
+    visibilityState: options.pageHidden === true ? "hidden" : "visible",
     readyState: options.readyState ?? "complete",
     activeElement: options.outerActive === "elsewhere" ? { tagName: "DIV" } : frame,
     body: innerBody,
@@ -976,6 +985,8 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
   const sandbox: Record<string, unknown> = {
     location,
     document,
+    getComputedStyle: (el: { style?: Record<string, string> } | null) =>
+      el?.style ?? { display: "block", visibility: "visible", opacity: "1" },
     innerWidth: options.width ?? 1600,
     innerHeight: options.height ?? 1000,
     URL,
@@ -1121,6 +1132,25 @@ test("模态的四种独立语义标记均守卫顶层与画布 iframe", async (
       reason: "modal",
     });
   }
+});
+
+test("页面 hidden（最小化/遮挡）时仍拦截有尺寸的真实模态", async () => {
+  for (const mode of ["click", "key", "text"] as const) {
+    expect(await runGuardOnFakeDom(mode, { modal: true, pageHidden: true })).toMatchObject({
+      ok: false,
+      reason: "modal",
+    });
+    expect(await runGuardOnFakeDom(mode, { innerModal: true, pageHidden: true })).toMatchObject({
+      ok: false,
+      reason: "modal",
+    });
+  }
+});
+
+test("页面 hidden 时 display:none 的模态容器不算打开", async () => {
+  expect(
+    await runGuardOnFakeDom("click", { modal: true, pageHidden: true, modalDisplayNone: true }),
+  ).toEqual({ ok: true });
 });
 
 test("守卫表达式在假 DOM 上按 click 命中、内层命中与视口判定", async () => {

@@ -576,8 +576,13 @@ export function inputGuardExpression(options: CdpInputGuardOptions): string {
         const classes = (el.getAttribute('class') || '').split(/\s+/);
         if (!classes.some(token => /^lc_modal(?:_[\w-]+)?$/.test(token))) continue;
       }
-      // 后台页面不能仅凭 visibilityState 判定弹层不存在。
-      if (el.checkVisibility && !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
+      // checkVisibility 在窗口最小化/被遮挡时对整页恒 false（真机实测），
+      // 必须先看自身样式；页面可见时才把 checkVisibility 当附加过滤。
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (parseFloat(style.opacity || '1') === 0) continue;
+      if (doc.visibilityState === 'visible' && el.checkVisibility &&
+          !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) return true;
     }

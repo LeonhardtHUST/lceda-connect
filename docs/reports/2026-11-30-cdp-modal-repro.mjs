@@ -44,6 +44,11 @@ function node(tag, attributes, box, visible = true) {
     closest: (selector) =>
       selector === "[inert]" && Object.hasOwn(attributes, "inert") ? {} : null,
     checkVisibility: () => visible,
+    style: {
+      display: visible ? "block" : "none",
+      visibility: "visible",
+      opacity: "1",
+    },
     getBoundingClientRect: () => box,
   };
 }
@@ -102,6 +107,8 @@ async function scenario(
     ...viewport,
     URL,
     document,
+    getComputedStyle: (el) =>
+      el?.style ?? { display: "block", visibility: "visible", opacity: "1" },
     location: new URL(`${origin}/editor`),
     _EXTAPI_ROOT_: {
       dmt_Pcb: { getCurrentPcbInfo: async () => ({ uuid: documentUuid }) },
