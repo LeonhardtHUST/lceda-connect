@@ -82,9 +82,10 @@ export const INPUT_MAX_TEXT_LENGTH = 1024;
 export const INPUT_MAX_COORDINATE = 65_535;
 /** 读 `/json/list` 的 HTTP 超时。 */
 export const INPUT_HTTP_TIMEOUT_MS = 5_000;
-/** 识别原生、ARIA 和上游常见类名的可见弹层，不要求最小尺寸或文字。 */
-export const INPUT_MODAL_SELECTOR =
-  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="lc_modal"], [class*="modal"], [class*="dialog"]';
+const SEMANTIC_MODAL_SELECTOR =
+  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+/** 模态候选：原生、ARIA 或 EDA 已知容器；EDA 候选后续还须验证完整类 token。 */
+export const INPUT_MODAL_SELECTOR = `${SEMANTIC_MODAL_SELECTOR}, [class*="lc_modal"]`;
 
 /** 允许发送的按键；`code` 与 `key` 同名，虚拟键码沿用 Windows 口径。 */
 export const INPUT_KEY_CODES = {
@@ -549,6 +550,7 @@ export function inputGuardExpression(options: CdpInputGuardOptions): string {
     markers: [...UI_SHELL_MARKERS],
     minMarkers: UI_SHELL_MIN_MARKERS,
     modalSelector: INPUT_MODAL_SELECTOR,
+    semanticModalSelector: SEMANTIC_MODAL_SELECTOR,
   });
   const block =
     options.mode === "click"
@@ -568,6 +570,12 @@ export function inputGuardExpression(options: CdpInputGuardOptions): string {
     if (!doc) return false;
     const nodes = Array.from(doc.querySelectorAll(want.modalSelector));
     for (const el of nodes) {
+      // 普通属性控件也叫 modal-selector_* / input_open_dialog_*；只接受有
+      // 对话框语义的节点或已验证的 EDA 容器类（如 lc_modal_RVdjQ）。
+      if (!el.matches(want.semanticModalSelector)) {
+        const classes = (el.getAttribute('class') || '').split(/\s+/);
+        if (!classes.some(token => /^lc_modal(?:_[\w-]+)?$/.test(token))) continue;
+      }
       // 后台页面不能仅凭 visibilityState 判定弹层不存在。
       if (el.checkVisibility && !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
       const rect = el.getBoundingClientRect();

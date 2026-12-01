@@ -10,7 +10,6 @@ import {
   INPUT_EDITOR_PATH,
   INPUT_KEY_CODES,
   INPUT_MAX_TEXT_LENGTH,
-  INPUT_MODAL_SELECTOR,
   dispatchCdpInput,
   inputGuardExpression,
   selectInputTarget,
@@ -852,6 +851,13 @@ interface GuardDomOptions {
   frameReadyState?: string;
   frameSrcdoc?: boolean;
   smallModal?: boolean;
+  modalClass?: string;
+  modalSemantic?:
+    | "dialog[open]"
+    | '[role="dialog"]'
+    | '[role="alertdialog"]'
+    | '[aria-modal="true"]';
+  modalOffscreen?: boolean;
   frameClientWidth?: number;
   frameClientHeight?: number;
   width?: number;
@@ -873,15 +879,31 @@ interface GuardDomOptions {
 
 function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
   const innerBody = { tagName: "BODY" };
+  const modalLeft = options.modalOffscreen ? -2000 : 0;
+  const modalWidth = options.smallModal ? 20 : 640;
+  const modalHeight = options.smallModal ? 10 : 480;
+  const modalSemantic =
+    options.modalSemantic ?? (options.modalClass === undefined ? "dialog[open]" : null);
   const modalNode = {
+    // 模拟实际候选选择：不预先把所有带非零尺寸的节点当成模态。
+    matches: (selectors: string) =>
+      selectors.split(",").some((raw) => {
+        const selector = raw.trim();
+        const substring = /^\[class\*="([^"]+)"\]$/.exec(selector)?.[1];
+        return (
+          selector === modalSemantic ||
+          (substring !== undefined && options.modalClass?.includes(substring) === true)
+        );
+      }),
+    getAttribute: (name: string) => (name === "class" ? (options.modalClass ?? null) : null),
     checkVisibility: () => options.modalHidden !== true,
     getBoundingClientRect: () => ({
-      left: 0,
+      left: modalLeft,
       top: 0,
-      right: 640,
-      bottom: 480,
-      width: options.smallModal ? 20 : 640,
-      height: options.smallModal ? 10 : 480,
+      right: modalLeft + modalWidth,
+      bottom: modalHeight,
+      width: modalWidth,
+      height: modalHeight,
     }),
     innerText: options.smallModal ? "" : "确认",
   };
@@ -910,7 +932,7 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
     body: innerBody,
     elementFromPoint: () => innerHit,
     querySelectorAll: (selector: string) =>
-      selector === INPUT_MODAL_SELECTOR && options.innerModal === true ? [modalNode] : [],
+      options.innerModal === true && modalNode.matches(selector) ? [modalNode] : [],
   };
   const frame = {
     src: options.frameSrc ?? "https://pro.lceda.cn/editframe",
@@ -947,8 +969,7 @@ function guardSandbox(options: GuardDomOptions = {}): Record<string, unknown> {
     querySelector: (selector: string) => (markers.includes(selector) ? {} : null),
     querySelectorAll: (selector: string) => {
       if (selector === "iframe.editframe") return frames;
-      if (selector === INPUT_MODAL_SELECTOR) return modalVisible ? [modalNode] : [];
-      return [];
+      return modalVisible && modalNode.matches(selector) ? [modalNode] : [];
     },
     elementFromPoint: () => (options.hit === "none" ? null : frame),
   };
@@ -1040,6 +1061,62 @@ test("输入守卫拒绝尺寸很小且不含文字的可见模态框", async ()
       reason: "modal",
     });
     expect(await runGuardOnFakeDom(mode, { innerModal: true, smallModal: true })).toMatchObject({
+      ok: false,
+      reason: "modal",
+    });
+  }
+});
+
+test("普通属性控件不能因类名含 modal/dialog 而阻断定向输入", async () => {
+  for (const mode of ["click", "key", "text"] as const) {
+    for (const [modalClass, modalOffscreen] of [
+      ["modal-selector_4usiJ", false],
+      ["input_open_dialog_zPmec", false],
+      ["modal-selector_4usiJ", true],
+      ["not_lc_modal_RVdjQ", false],
+    ] as const) {
+      const options = {
+        modalClass,
+        modalOffscreen,
+        ...(mode === "text" ? { innerActive: { tagName: "TEXTAREA" } } : {}),
+      };
+      expect(await runGuardOnFakeDom(mode, { ...options, modal: true })).toEqual({ ok: true });
+      expect(await runGuardOnFakeDom(mode, { ...options, innerModal: true })).toEqual({ ok: true });
+    }
+  }
+});
+
+test("已知 EDA 模态容器只按完整类 token 识别，不受视口和最小尺寸影响", async () => {
+  for (const modalClass of ["lc_modal", "ui lc_modal_RVdjQ active"]) {
+    const options = { modalClass, smallModal: true, modalOffscreen: true };
+    expect(await runGuardOnFakeDom("click", { ...options, modal: true })).toMatchObject({
+      ok: false,
+      reason: "modal",
+    });
+    for (const mode of ["click", "key", "text"] as const) {
+      expect(await runGuardOnFakeDom(mode, { ...options, innerModal: true })).toMatchObject({
+        ok: false,
+        reason: "modal",
+      });
+    }
+    expect(
+      await runGuardOnFakeDom("click", { ...options, modal: true, modalHidden: true }),
+    ).toEqual({ ok: true });
+  }
+});
+
+test("模态的四种独立语义标记均守卫顶层与画布 iframe", async () => {
+  for (const modalSemantic of [
+    "dialog[open]",
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[aria-modal="true"]',
+  ] as const) {
+    expect(await runGuardOnFakeDom("click", { modal: true, modalSemantic })).toMatchObject({
+      ok: false,
+      reason: "modal",
+    });
+    expect(await runGuardOnFakeDom("click", { innerModal: true, modalSemantic })).toMatchObject({
       ok: false,
       reason: "modal",
     });
