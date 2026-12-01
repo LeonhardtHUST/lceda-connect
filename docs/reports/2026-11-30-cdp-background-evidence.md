@@ -81,7 +81,7 @@
 
 ## 本地修复候选
 
-定向输入改为匹配原生/ARIA 对话框语义或已知的 EDA `lc_modal` 类 token，不再因普通元素类名含 `modal` 或 `dialog` 就阻断。保留非零尺寸和既有 CSS 可见性检查、顶层及 iframe 检查、等待期间复查与发送语义。独立评审核实仓库记录中的 `lc_modal` 与 `lc_modal_RVdjQ` 都可识别；未在真机覆盖其它无标记的旧窗口，也未改动遮挡时 `checkVisibility()` 的历史差异。
+定向输入改为匹配原生/ARIA 对话框语义或已知的 EDA `lc_modal` 类 token，不再因普通元素类名含 `modal` 或 `dialog` 就阻断。保留非零尺寸和既有 CSS 可见性检查、顶层及 iframe 检查、等待期间复查与发送语义。独立评审核实仓库记录中的 `lc_modal` 与 `lc_modal_RVdjQ` 都可识别；未在真机覆盖其它无标记的旧窗口。遮挡时的 `checkVisibility()` 差异另立[专项](./2026-12-01-hidden-modal-guard.md)处理：守卫改为先看元素自身样式与几何，仅页面可见时才用 `checkVisibility`。
 
 候选已通过全量测试（601 通过、3 跳过）、静态检查和打包；独立误判复现 13/13 通过。为避免与同报 `0.4.4` 的全局版本混淆，逐文件核对 Windows 暂存 `dist` 与本地构建一致；`dist` 内全部 `.mjs` 的排序 SHA-256 清单再哈希为 `7e0e07b4544696a3fec79f62f1c43764ccd248bec4f1ec7f62084370ea2394e8`（`sha256sum -- *.mjs | LC_ALL=C sort | sha256sum`）。此指纹不包含外部运行时依赖。
 
