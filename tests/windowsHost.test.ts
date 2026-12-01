@@ -122,6 +122,84 @@ test("resolveWindowsMcpEntry：兼容 pnpm v11 的 hash 全局布局", () => {
   );
 });
 
+test("resolveWindowsMcpEntry：残留旧 hash 目录时按 package.json 版本取最新", () => {
+  const oldEntry = "/mnt/c/pnpm/global/v11/aaa-old/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const freshEntry = "/mnt/c/pnpm/global/v11/bbb-new/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const entry = resolveWindowsMcpEntry(
+    {},
+    probes({
+      exists: (file) => file === oldEntry || file === freshEntry,
+      listDir: (dir) => (dir === "/mnt/c/pnpm/global/v11" ? ["aaa-old", "bbb-new"] : null),
+      readText: (file) => {
+        if (file === "/mnt/c/pnpm/global/v11/aaa-old/node_modules/lceda-connect/package.json") {
+          return JSON.stringify({ name: "lceda-connect", version: "0.4.4" });
+        }
+        if (file === "/mnt/c/pnpm/global/v11/bbb-new/node_modules/lceda-connect/package.json") {
+          return JSON.stringify({ name: "lceda-connect", version: "0.4.5" });
+        }
+        return null;
+      },
+      runText: (command, args) => {
+        if (command === "cmd.exe" && args.join(" ") === "/d /c pnpm root -g") {
+          return "C:\\pnpm\\global\\v11";
+        }
+        if (command === "cmd.exe" && args.join(" ") === "/d /c set") return windowsSet;
+        return null;
+      },
+    }),
+  );
+  expect(entry?.winPath).toBe(
+    "C:\\pnpm\\global\\v11\\bbb-new\\node_modules\\lceda-connect\\dist\\cli-mcp.mjs",
+  );
+});
+
+test("resolveWindowsMcpEntry：包名不符或版本不可读的候选不抢最新版本", () => {
+  const alien = "/mnt/c/pnpm/global/v11/aaa/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const valid = "/mnt/c/pnpm/global/v11/bbb/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const entry = resolveWindowsMcpEntry(
+    {},
+    probes({
+      exists: (file) => file === alien || file === valid,
+      listDir: (dir) => (dir === "/mnt/c/pnpm/global/v11" ? ["aaa", "bbb"] : null),
+      readText: (file) => {
+        if (file.includes("/aaa/")) return JSON.stringify({ name: "not-lceda", version: "9.9.9" });
+        if (file.includes("/bbb/"))
+          return JSON.stringify({ name: "lceda-connect", version: "0.4.5" });
+        return null;
+      },
+      runText: (command, args) => {
+        if (command === "cmd.exe" && args.join(" ") === "/d /c pnpm root -g") {
+          return "C:\\pnpm\\global\\v11";
+        }
+        if (command === "cmd.exe" && args.join(" ") === "/d /c set") return windowsSet;
+        return null;
+      },
+    }),
+  );
+  expect(entry?.winPath).toContain("\\bbb\\");
+});
+
+test("resolveWindowsMcpEntry：所有候选都读不到版本时保持发现顺序", () => {
+  const first = "/mnt/c/pnpm/global/v11/aaa/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const second = "/mnt/c/pnpm/global/v11/bbb/node_modules/lceda-connect/dist/cli-mcp.mjs";
+  const entry = resolveWindowsMcpEntry(
+    {},
+    probes({
+      exists: (file) => file === first || file === second,
+      listDir: (dir) => (dir === "/mnt/c/pnpm/global/v11" ? ["aaa", "bbb"] : null),
+      readText: () => null,
+      runText: (command, args) => {
+        if (command === "cmd.exe" && args.join(" ") === "/d /c pnpm root -g") {
+          return "C:\\pnpm\\global\\v11";
+        }
+        if (command === "cmd.exe" && args.join(" ") === "/d /c set") return windowsSet;
+        return null;
+      },
+    }),
+  );
+  expect(entry?.winPath).toContain("\\aaa\\");
+});
+
 test("resolveWindowsMcpEntry：显式 --script 优先，缺失返回 null", () => {
   const hit = resolveWindowsMcpEntry(
     {},

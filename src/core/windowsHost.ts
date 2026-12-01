@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { networkInterfaces } from "node:os";
 
 import { HOST_CDP_PORT_ENV, HOST_CDP_UUID_ENV } from "./cdpPort.ts";
@@ -24,6 +25,8 @@ export interface InteropProbes {
   exists?: (file: string) => boolean;
   /** 列目录（WSL 路径）；用于 pnpm v11 的 hash 布局。 */
   listDir?: (dir: string) => string[] | null;
+  /** 读文本文件（WSL 路径）；用于校验候选安装的包名与版本。 */
+  readText?: (file: string) => string | null;
   interfaces?: () => NodeJS.Dict<ReturnType<typeof networkInterfaces>[string]>;
 }
 
@@ -55,6 +58,15 @@ function resolveProbes(probes: InteropProbes = {}): Required<InteropProbes> {
             .readdirSync(dir, { withFileTypes: true })
             .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
             .map((entry) => entry.name);
+        } catch {
+          return null;
+        }
+      }),
+    readText:
+      probes.readText ??
+      ((file) => {
+        try {
+          return fs.readFileSync(file, "utf8");
         } catch {
           return null;
         }
@@ -312,27 +324,76 @@ export function resolveWindowsMcpEntry(
   }
   if (env.APPDATA) roots.push(`${env.APPDATA}\\npm\\node_modules`);
   const seen = new Set<string>();
-  const tryEntry = (entry: string, root: string): WindowsExecutable | null => {
-    if (seen.has(entry.toLowerCase())) return null;
+  const found: WindowsExecutable[] = [];
+  const tryEntry = (entry: string, root: string): void => {
+    if (seen.has(entry.toLowerCase())) return;
     seen.add(entry.toLowerCase());
     const item = executableOf(entry, `全局安装（${root}）`);
-    return item && resolved.exists(item.wslPath) ? item : null;
+    if (item && resolved.exists(item.wslPath)) found.push(item);
   };
   for (const root of roots) {
     // npm / 旧 pnpm：<root>\lceda-connect\dist\...
-    const direct = tryEntry(`${root}\\${PACKAGE_ENTRY}`, root);
-    if (direct) return direct;
+    tryEntry(`${root}\\${PACKAGE_ENTRY}`, root);
     // pnpm v11 全局布局：<root>\<hash>\node_modules\lceda-connect\dist\...
     const wslRoot = windowsPathToWslPath(root);
-    if (!wslRoot) continue;
-    for (const name of (resolved.listDir(wslRoot) ?? []).slice(0, 64)) {
-      const hashEntry = tryEntry(`${root}\\${name}\\node_modules\\${PACKAGE_ENTRY}`, root);
-      if (hashEntry) return hashEntry;
+    if (wslRoot) {
+      for (const name of (resolved.listDir(wslRoot) ?? []).slice(0, 64)) {
+        tryEntry(`${root}\\${name}\\node_modules\\${PACKAGE_ENTRY}`, root);
+      }
     }
-    const nested = tryEntry(`${root}\\node_modules\\${PACKAGE_ENTRY}`, root);
-    if (nested) return nested;
+    tryEntry(`${root}\\node_modules\\${PACKAGE_ENTRY}`, root);
   }
-  return null;
+  // 升级后旧 hash 目录可能残留：按 package.json 版本取最高，读不到版本时保持发现顺序。
+  return pickNewestEntry(found, resolved);
+}
+
+function pickNewestEntry(
+  candidates: readonly WindowsExecutable[],
+  resolved: Required<InteropProbes>,
+): WindowsExecutable | null {
+  let best: WindowsExecutable | null = null;
+  let bestVersion: string | null = null;
+  for (const candidate of candidates) {
+    const version = packageVersionOf(candidate, resolved);
+    if (!version) {
+      best ??= candidate;
+      continue;
+    }
+    if (!bestVersion || compareSemver(version, bestVersion) > 0) {
+      best = candidate;
+      bestVersion = version;
+    }
+  }
+  return best;
+}
+
+/** 读候选入口同包 package.json 的版本；包名不符或读不到时返回 null。 */
+function packageVersionOf(
+  entry: WindowsExecutable,
+  resolved: Required<InteropProbes>,
+): string | null {
+  const wslEntry = entry.wslPath;
+  const pkgFile = path.posix.join(path.posix.dirname(path.posix.dirname(wslEntry)), "package.json");
+  const text = resolved.readText(pkgFile);
+  if (!text) return null;
+  try {
+    const manifest = JSON.parse(text) as { name?: unknown; version?: unknown };
+    if (manifest.name !== "lceda-connect" || typeof manifest.version !== "string") return null;
+    return /^\d+\.\d+\.\d+$/.test(manifest.version) ? manifest.version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 只比较 x.y.z 三个十进制段；调用方已保证格式。 */
+function compareSemver(left: string, right: string): number {
+  const a = left.split(".").map(Number);
+  const b = right.split(".").map(Number);
+  for (let index = 0; index < 3; index += 1) {
+    const delta = (a[index] ?? 0) - (b[index] ?? 0);
+    if (delta !== 0) return delta;
+  }
+  return 0;
 }
 
 export interface WslFacingHostResult {
