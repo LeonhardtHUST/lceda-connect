@@ -2,6 +2,11 @@
 
 本项目较重要的变更都记在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按 [语义化版本](https://semver.org/lang/zh-CN/) 走。
 
+## [0.4.6] - 2026-12-02
+
+- `mcp host` 自动查找 Windows 全局安装时，在发现的候选中优先选择包名匹配且版本最高的稳定版，减少 pnpm 升级后残留目录导致启动旧版 MCP 的情况。显式指定的入口仍优先。
+- 加固 `cdp input` / `cdp_input` 的模态检查：页面报告 `hidden` 时，根据元素样式和尺寸判断，不以 `checkVisibility()` 的否定结果单独排除模态。实测 EDA Pro 4.1.105 / Chromium 146 的内置「设计规则」在最小化前后均被新旧守卫识别；未复现历史漏判，也不承诺最小化时可派发输入。
+
 ## [0.4.5] - 2026-12-01
 
 - `cdp input` / `cdp_input` 不再把类名含 `modal` / `dialog` 的普通控件当成打开的模态框：守卫只识别原生 `dialog[open]`、ARIA 对话框语义和完整的 `lc_modal` 容器类，避免前台也拒发输入。确认位、文档身份、派发前后复查与结果未知不重发均保持不变。

@@ -56,11 +56,11 @@ iframe 内部文档的 `visibilityState` 跟随顶层页面，因此同一条逻
 
 操作者在指定 Blink 副本的 `PCB1` 打开「设计 → 设计规则…」。核对回环监听进程、窗口和页面身份、工程路径及活动 PCB；三次读回均确认临时注入探针不存在。本轮以只读方式执行当前源码生成的派发前守卫表达式，并与恢复为无条件使用 `checkVisibility()` 的旧判据对照。未调用 `cdp_input` 或派发任何输入。
 
-| 窗口状态 | 页面状态 | 规则管理容器尺寸（CSS px） | `checkVisibility()` | 旧守卫 | 新守卫 |
-| --- | --- | --- | --- | --- | --- |
-| 最小化前 | `visible` | 709 × 782 | `true` | `reason=modal` | `reason=modal` |
-| Win32 确认最小化 | `hidden` | 709 × 782 | `true` | `reason=modal` | `reason=modal` |
-| 无激活还原后 | `visible` | 709 × 782 | `true` | `reason=modal` | `reason=modal` |
+| 窗口状态         | 页面状态  | 规则管理容器尺寸（CSS px） | `checkVisibility()` | 旧守卫         | 新守卫         |
+| ---------------- | --------- | -------------------------- | ------------------- | -------------- | -------------- |
+| 最小化前         | `visible` | 709 × 782                  | `true`              | `reason=modal` | `reason=modal` |
+| Win32 确认最小化 | `hidden`  | 709 × 782                  | `true`              | `reason=modal` | `reason=modal` |
+| 无激活还原后     | `visible` | 709 × 782                  | `true`              | `reason=modal` | `reason=modal` |
 
 同一 EDA Pro `4.1.105` / Chromium `146.0.7680.188` 实例中，三次选区读数均为 0。最小化与还原前后的 Win32 前台句柄在各次读回中均未变化。还原后内置弹窗仍开着，未改规则、未保存。
 

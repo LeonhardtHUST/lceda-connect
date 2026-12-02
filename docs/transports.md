@@ -136,7 +136,7 @@ npx -y lceda-connect mcp host --port 9333
 `mcp host` 会：
 
 1. 找到 Windows 的 `node.exe`（`LCEDA_WINDOWS_NODE` > `where node.exe` > 常见安装位置）；
-2. 找到 Windows 全局安装的 `lceda-connect/dist/cli-mcp.mjs`（`LCEDA_WINDOWS_MCP` > `pnpm/npm root -g` > `%APPDATA%\npm`）；
+2. 用 `--script` 或 `LCEDA_WINDOWS_MCP` 固定 Windows 入口；否则从 `pnpm/npm root -g` 和 `%APPDATA%\npm` 搜索全局安装。在已发现的候选中，优先选择包名匹配且版本最高的稳定版；无法确认任何候选的稳定版本时，保留发现顺序。可用 `--print-config` 确认实际路径；
 3. 用 `cmd.exe /d /c set` 取真实 Windows 环境，把当前进程里的 `LCEDA_*` 配置叠加进去，`/mnt/d/...` 路径自动转 `D:\...`；强制 `LCEDA_ENV=windows-native`，丢弃 WSL 专用的 `LCEDA_LEDA_IN` / `LCEDA_WINDOWS_HOST` 并告警。经白名单筛选的配置由 `WSLENV` 传入 Windows，不需要手动导出端口；
 4. 以 stdio 透传拉起 Windows MCP（stdin 也转发，客户端关闭输入时子进程会退出）。
 

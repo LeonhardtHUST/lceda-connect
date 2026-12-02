@@ -76,7 +76,9 @@ MCP 进程和 EasyEDA 是否在同一网络命名空间，决定在线工具能�
   "headers": { "Authorization": "Bearer my-secret" } }
 ```
 
-`mcp host --print-config` 会打印可直接粘贴的配置。实测边界：Windows 上只绑 `127.0.0.1` 的服务，WSL NAT 里**连不上**（即使走宿主 IP）；跨 OS 必须绑 WSL 虚拟网卡地址或 `0.0.0.0`（后者暴露 LAN，不推荐）。细节与实测数据见 [docs/transports.md](docs/transports.md)。
+`mcp host --print-config` 会打印可直接粘贴的配置，也能用来核对实际选中的 Windows 入口。若发现多个安装，默认优先选择已发现的最高稳定版本；要固定入口，用 `--script` 显式指定。升级后，重连 MCP 以启动新版本。
+
+实测边界：Windows 上只绑 `127.0.0.1` 的服务，WSL NAT 里**连不上**（即使走宿主 IP）；跨 OS 必须绑 WSL 虚拟网卡地址或 `0.0.0.0`（后者暴露 LAN，不推荐）。细节与实测数据见 [docs/transports.md](docs/transports.md)。
 
 ### 2. Codex (Codex CLI / ChatGPT Desktop)
 
