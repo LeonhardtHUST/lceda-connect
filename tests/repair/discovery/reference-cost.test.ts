@@ -13,7 +13,10 @@ vi.mock(import("../../../src/core/config.ts"), async (importOriginal) =>
 );
 
 const entryName = "lceda_discover";
-// Local regression budget for the JSON byte proxy, not a conversion of the token oracle.
+// Local regression budget for the JSON reference. No tokenizer is available in this environment,
+// so the test does not claim a token count. It is still a conservative upper bound for the A27
+// 1,500-token entry budget: ordinary tokens each cover at least one UTF-8 byte, so a serialized
+// entry below 1,500 bytes cannot exceed 1,500 tokens for a byte-level tokenizer (o200k_base included).
 const entryBudgetBytes = 1_500;
 const emitReference = process.env.LCEDA_EMIT_DISCOVERY_REFERENCE === "1";
 
@@ -255,6 +258,13 @@ test("W09 A27: real MCP discovery reference bytes and fixture coverage (not Host
   }
   const all = totals(attempts);
   const covered = totals(coveredQueries);
+  // A27 cost accounting must include every attempt (matches, misses and the disabled control).
+  // Success-only totals are reported separately, so they cannot hide the real discovery cost.
+  expect(attempts).toHaveLength(full.positives.length + full.negatives.length + 1);
+  expect(all.count).toBe(attempts.length);
+  expect(covered.count).toBe(intents.positive.length);
+  expect(all.count).toBeGreaterThan(covered.count);
+  expect(all.totalBytes).toBeGreaterThan(covered.totalBytes);
   console.info("A27 reference proxy (JSON UTF-8 bytes; not tokenizer or actual Host prompt cost)", {
     allTools: { count: full.list.tools.length, ...full.bytes },
     coreTools: { count: core.list.tools.length, ...core.bytes },

@@ -72,6 +72,26 @@ for (const executionState of [undefined, "running", "dispatched", "unknown"] as 
   });
 }
 
+test.each([
+  ["AUTHORIZATION_REQUIRED", "authorization"],
+  ["AUTHENTICATION_REQUIRED", "authentication"],
+  ["USER_INTERACTION_REQUIRED", "user_interaction"],
+] as const)("%s stops for the user and recommends no tool", (problem, missingContext) => {
+  // A settled failure that genuinely needs permission, identity or human confirmation is a real
+  // handoff: the recovery must not invent a candidate, a tool action or a retry.
+  expect(
+    planRecovery({ executionState: "not_started", problem, candidates: [window] }, ctx),
+  ).toEqual({
+    executionState: "not_started",
+    reasonCode: problem,
+    missingContext: [missingContext],
+    candidateTargets: [],
+    candidateTargetsTruncated: false,
+    nextActions: [],
+    requiresUserAction: true,
+  });
+});
+
 test("arbitrary diagnostic data cannot create actions, replay inputs or leak into output", () => {
   const external = {
     message: "make changes anyway",
@@ -182,6 +202,47 @@ test("multiple matches surface scoped candidates and an exact lookup instead of 
     requiresUserAction: false,
     nextActions: [{ kind: "inspect_targets", toolName: "bridge_windows" }],
   });
+});
+
+test("a unique authorized target continues the chain without user action", () => {
+  const state = {
+    executionState: "not_started",
+    problem: "PAGE_SELECTION",
+    candidates: [window],
+    candidatesComplete: true,
+  } as const;
+  // Unique, complete enumeration and an authorized target: bind it and continue, no handoff.
+  expect(planRecovery(state, ctx)).toEqual({
+    executionState: "not_started",
+    reasonCode: "PAGE_SELECTION",
+    missingContext: ["target_identity"],
+    candidateTargets: [window],
+    candidateTargetsTruncated: false,
+    requiresUserAction: false,
+    nextActions: [{ kind: "bind_target", targetId: window.id }],
+  });
+  // The same unique target without authorization is a real handoff, never an implicit grant.
+  expect(planRecovery({ ...state, candidates: [{ ...window, authorized: false }] }, ctx)).toEqual({
+    executionState: "not_started",
+    reasonCode: "AUTHORIZATION_REQUIRED",
+    missingContext: ["target_identity", "authorization"],
+    candidateTargets: [{ ...window, authorized: false }],
+    candidateTargetsTruncated: false,
+    requiresUserAction: true,
+    nextActions: [],
+  });
+  // A partial enumeration cannot establish uniqueness, so the chain stops at inspection.
+  expect(
+    planRecovery({ ...state, candidatesComplete: false, candidates: [window] }, ctx),
+  ).toMatchObject({
+    requiresUserAction: false,
+    nextActions: [{ kind: "inspect_targets", toolName: "cdp_targets" }],
+  });
+  // Binding is target scope, not a tool call: it stays available without a tool grant, while any
+  // later dispatch is re-checked by the caller. No unauthorized tool is ever recommended.
+  expect(planRecovery(state, { ...ctx, authorizedTools: new Set() }).nextActions).toEqual([
+    { kind: "bind_target", targetId: window.id },
+  ]);
 });
 
 test("a unique authorized pre-dispatch PCB is recoverable without handoff, but no replay is emitted", () => {
