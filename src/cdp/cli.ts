@@ -13,28 +13,33 @@ import { hr, paint } from "../core/term.ts";
 import { Board } from "./board.ts";
 import {
   DEFAULT_CDP_HOST,
-  attributionOf,
   defaultPortFromEnv,
   discover,
   endpointUrl,
   parsePortRange,
-  profileLabel,
   requireLoopbackHost,
   resolveEndpoint,
   versionBrowser,
   versionWebSocketUrl,
 } from "./discover.ts";
 import { activeDocument, listDocuments, openDocument } from "./docs.ts";
+import { documentListView, documentView, openedDocumentView } from "./documentView.ts";
+import { discoverView, frameRowsView, targetView } from "./endpointView.ts";
 import { asCdpError, CdpError } from "./errors.ts";
-import { EvalUsageError, evaluateInContext, planEval, type EvalContext } from "./eval.ts";
+import { EvalUsageError, evaluateInContext, prepareFixedUiEval, type EvalContext } from "./eval.ts";
 import { sendCdpInput } from "./input.ts";
 import { cdpInputActionSchema } from "./inputSchema.ts";
 import { pickPage } from "./pickPage.ts";
-import { redact } from "./redact.ts";
+import { REDACTED, redact, redactDeep } from "./redact.ts";
 import { screenshotToFile } from "./screenshot.ts";
 import { CdpSession } from "./session.ts";
-import { firstSideEffectPattern, hasSideEffects } from "./sideEffects.ts";
-import { fetchFrameTree, flattenFrameTree, formatFrameTree, listTargets } from "./targets.ts";
+import {
+  fetchFrameTree,
+  flattenFrameTree,
+  formatFrameTree,
+  hasCompleteMatchEvidence,
+  listTargetSnapshot,
+} from "./targets.ts";
 
 /**
  * `lceda-connect cdp-client <动作>` 的实现（源仓库 lceda_cdp.py 的 CLI 部分）。
@@ -86,24 +91,24 @@ const EVAL_OPTIONS: readonly OptionSpec[] = [
     name: "expr",
     type: "string",
     placeholder: "JS",
-    description: "原样求值的表达式；--context ui 必填",
+    description: "只接受 document.readyState 或 document.visibilityState（须指定 --context ui）",
   },
   {
     name: "api",
     type: "string",
     placeholder: "BODY",
-    description: "扩展 API 上下文的 async 函数体（自动注入 A = _EXTAPI_ROOT_）",
+    description: "旧版兼容参数；当前不派发通用 API",
   },
   {
     name: "context",
     type: "string",
     placeholder: "api|ui",
-    description: "求值上下文，默认 api",
+    description: "须显式指定 ui 才能读取固定属性；api 为旧版兼容值",
   },
   {
     name: "allow-side-effects",
     type: "boolean",
-    description: "确认表达式有副作用并允许执行",
+    description: "已弃用的兼容标志，不能放宽读取限制",
   },
 ];
 
@@ -293,7 +298,7 @@ export function cdpClientHelp(): string[] {
     "    discover    发现并验证 CDP 端点（uuid 归属）",
     "    targets     列出 page / iframe / worker target",
     "    frames      列出页面的 iframe 结构",
-    "    eval        在页面里执行 JS（默认只读）",
+    "    eval        只读取顶层 UI 的固定状态属性；不执行通用 JS 或 API",
     "    shot        截取当前页面可视区",
     "    docs        文档列表 / 当前文档 / 打开文档",
     "    input       向指定 PCB 页面派发输入（input --help）",
@@ -320,9 +325,7 @@ export function cdpClientHelp(): string[] {
     paint.white("  例子:"),
     "    lceda-connect cdp-client discover",
     "    lceda-connect cdp-client targets --json",
-    '    lceda-connect cdp-client eval --expr "document.title" --json',
-    "    lceda-connect cdp-client eval --context ui --expr \"document.querySelectorAll('[class*=lc_modal]').length\"",
-    '    lceda-connect cdp-client eval --api "return await A.pcb_Layer.getCurrentLayer()"',
+    '    lceda-connect cdp-client eval --context ui --expr "document.readyState" --json',
     "    lceda-connect cdp-client shot --out page.png --fit",
     "    lceda-connect cdp-client docs open --name PCB1",
     "",
@@ -348,17 +351,17 @@ function reportError(io: Io, error: unknown, json: boolean): number {
     emitJson(io, {
       ok: false,
       error: cdpError.code,
-      message: cdpError.message,
-      details: cdpError.details ?? null,
+      message: redact(cdpError.message),
+      details: redactDeep(cdpError.details ?? null),
     });
   } else {
-    io.err(paint.red(`  错误：${cdpError.message}`));
+    io.err(paint.red(`  错误：${redact(cdpError.message)}`));
   }
   return cdpError.exitCode;
 }
 
 function usageError(io: Io, message: string): number {
-  io.err(paint.red(`  ${message}`));
+  io.err(paint.red(`  ${redact(message)}`));
   printHelp(io);
   return 1;
 }
@@ -411,10 +414,10 @@ async function cmdDiscover(
     emitJson(io, {
       found: best !== null,
       endpoint: best ? endpointUrl(host, best.port) : null,
-      webSocketDebuggerUrl: best ? redact(versionWebSocketUrl(best.version)) || null : null,
-      browser: best ? versionBrowser(best.version) || null : null,
+      webSocketDebuggerUrl: best && versionWebSocketUrl(best.version) ? REDACTED : null,
+      browser: best ? redact(versionBrowser(best.version)) || null : null,
       livePorts: output.livePorts,
-      results: output.results,
+      results: output.results.map(discoverView),
     });
     return best ? 0 : 2;
   }
@@ -425,12 +428,12 @@ async function cmdDiscover(
     return 2;
   }
 
-  for (const item of output.results) {
-    const browser = versionBrowser(item.version) || "-";
+  for (const item of output.results.map(discoverView)) {
+    const browser = item.browser || "-";
     const mark = item.cdp && item.uuidMatch === true ? "HIT " : item.cdp ? "LIVE" : "DEAD";
     let line = `${mark} port=${String(item.port).padEnd(6)}${browser}`;
-    if (item.profile) line += `  profile=${profileLabel(item.profile)}`;
-    line += `  ${attributionOf(item)}`;
+    if (item.profile) line += `  profile=${item.profile}`;
+    line += `  ${item.attribution}`;
     io.out(line);
   }
 
@@ -449,9 +452,30 @@ async function cmdDiscover(
 
   io.out("");
   io.out(`endpoint  : ${endpointUrl(host, best.port)}`);
-  if (best.profile) io.out(`profile   : ${best.profile}`);
-  io.out(`websocket : ${redact(versionWebSocketUrl(best.version))}`);
+  const bestView = discoverView(best);
+  if (bestView.profile) io.out(`profile   : ${bestView.profile}`);
+  if (bestView.version?.webSocketDebuggerUrl) io.out(`websocket : ${REDACTED}`);
   return 0;
+}
+
+async function resolveCompleteSnapshot(
+  host: string,
+  port: number | undefined,
+  match?: string | null,
+) {
+  const endpoint = await resolveEndpoint(host, { port });
+  if (!endpoint) {
+    throw new CdpError("CDP_NOT_FOUND", "没有可用的 CDP 端点，先跑 discover。", { exitCode: 2 });
+  }
+  const snapshot = await listTargetSnapshot(host, endpoint.port);
+  if (!snapshot.complete || (match && !hasCompleteMatchEvidence(snapshot.targets, match))) {
+    throw new CdpError(
+      "CDP_TARGET_LIST_INCOMPLETE",
+      "CDP 未返回完整的目标列表；不能确认目标身份，未连接目标窗口。",
+      { exitCode: 2 },
+    );
+  }
+  return { endpoint, targets: snapshot.targets };
 }
 
 async function cmdTargets(
@@ -460,30 +484,20 @@ async function cmdTargets(
   port: number | undefined,
   json: boolean,
 ): Promise<number> {
-  const endpoint = await resolveEndpoint(host, { port });
-  if (!endpoint) {
-    throw new CdpError("CDP_NOT_FOUND", "没有可用的 CDP 端点，先跑 discover。", { exitCode: 2 });
-  }
-  const targets = await listTargets(host, endpoint.port);
+  const { endpoint, targets } = await resolveCompleteSnapshot(host, port);
+  const published = targets.map(targetView);
   if (json) {
-    emitJson(io, {
-      port: endpoint.port,
-      targets: targets.map((target) => ({
-        ...target,
-        title: redact(String(target.title ?? "")),
-        url: redact(String(target.url ?? "")),
-      })),
-    });
+    emitJson(io, { port: endpoint.port, targets: published });
     return 0;
   }
   io.out(`endpoint: ${endpointUrl(host, endpoint.port)}`);
-  io.out(`targets : ${targets.length}`);
-  targets.forEach((target, index) => {
+  io.out(`targets : ${published.length}`);
+  published.forEach((target, index) => {
     io.out("");
-    io.out(`[${index}] ${String(target.type ?? "")}`);
-    io.out(`    title: ${redact(String(target.title ?? ""))}`);
-    io.out(`    url  : ${redact(String(target.url ?? ""))}`);
-    io.out(`    id   : ${String(target.id ?? "")}`);
+    io.out(`[${index}] ${target.type ?? ""}`);
+    io.out(`    title: ${target.title ?? ""}`);
+    io.out(`    url  : ${target.url ?? ""}`);
+    io.out(`    id   : ${target.id ?? ""}`);
   });
   return 0;
 }
@@ -495,13 +509,10 @@ async function cmdFrames(
   port: number | undefined,
   json: boolean,
 ): Promise<number> {
-  const endpoint = await resolveEndpoint(host, { port });
-  if (!endpoint) {
-    throw new CdpError("CDP_NOT_FOUND", "没有可用的 CDP 端点，先跑 discover。", { exitCode: 2 });
-  }
-  const targets = await listTargets(host, endpoint.port);
+  const match = stringValue(parsed, "match") ?? null;
+  const { endpoint, targets } = await resolveCompleteSnapshot(host, port, match);
   const page = pickPage(targets, {
-    match: stringValue(parsed, "match") ?? null,
+    match,
     index: numberValue(parsed, "index") ?? null,
   });
   const session = await CdpSession.connect(
@@ -509,7 +520,7 @@ async function cmdFrames(
   );
   try {
     const tree = await fetchFrameTree(session);
-    const rows = flattenFrameTree(tree);
+    const rows = frameRowsView(flattenFrameTree(tree));
     if (json) {
       emitJson(io, {
         port: endpoint.port,
@@ -517,12 +528,12 @@ async function cmdFrames(
           title: redact(String(page.title ?? "")),
           url: redact(String(page.url ?? "")),
         },
-        frames: rows.map((row) => ({ ...row, url: redact(row.url) })),
+        frames: rows,
       });
       return 0;
     }
     io.out(`page: ${redact(String(page.title ?? ""))}`);
-    for (const line of formatFrameTree(rows.map((row) => ({ ...row, url: redact(row.url) })))) {
+    for (const line of formatFrameTree(rows)) {
       io.out(line);
     }
     return 0;
@@ -541,24 +552,12 @@ async function cmdEval(
   const context = evalContextOf(stringValue(parsed, "context"));
   const expression = stringValue(parsed, "expr");
   const apiBody = stringValue(parsed, "api");
-  const raw = expression ?? apiBody ?? "";
-  if (hasSideEffects(raw) && !boolValue(parsed, "allow-side-effects")) {
-    throw new CdpError(
-      "SIDE_EFFECTS",
-      `拒绝执行：表达式疑似有副作用（命中模式 ${firstSideEffectPattern(raw) ?? "未知"}）。` +
-        "确认影响并取得用户同意后，加 --allow-side-effects 重试。",
-      { exitCode: 3 },
-    );
-  }
-  const plan = planEval({ context, expression, apiBody });
+  const plan = prepareFixedUiEval({ context, expression, apiBody });
 
-  const endpoint = await resolveEndpoint(host, { port });
-  if (!endpoint) {
-    throw new CdpError("CDP_NOT_FOUND", "没有可用的 CDP 端点，先跑 discover。", { exitCode: 2 });
-  }
-  const targets = await listTargets(host, endpoint.port);
+  const match = stringValue(parsed, "match") ?? null;
+  const { endpoint, targets } = await resolveCompleteSnapshot(host, port, match);
   const page = pickPage(targets, {
-    match: stringValue(parsed, "match") ?? null,
+    match,
     index: numberValue(parsed, "index") ?? null,
     wantDocType: plan.wantDocType,
   });
@@ -574,17 +573,13 @@ async function cmdEval(
         context: plan.context,
         expression: plan.expression,
         value: outcome.value,
-        type: outcome.type ?? null,
+        type: outcome.type,
       });
       return 0;
     }
     io.out(`page: ${redact(String(page.title ?? ""))}`);
     io.out(`expr: ${plan.expression}`);
-    const value =
-      typeof outcome.value === "string"
-        ? redact(outcome.value)
-        : JSON.stringify(outcome.value, null, 2);
-    io.out(`value: ${value}`);
+    io.out(`value: ${outcome.value}`);
     return 0;
   } finally {
     session.close();
@@ -602,13 +597,10 @@ async function cmdShot(
   if (!outPath) throw new CliUsageError("shot 需要 --out <PATH>");
   const hideLayers = hideLayersOf(stringValue(parsed, "hide"));
 
-  const endpoint = await resolveEndpoint(host, { port });
-  if (!endpoint) {
-    throw new CdpError("CDP_NOT_FOUND", "没有可用的 CDP 端点，先跑 discover。", { exitCode: 2 });
-  }
-  const targets = await listTargets(host, endpoint.port);
+  const match = stringValue(parsed, "match") ?? null;
+  const { endpoint, targets } = await resolveCompleteSnapshot(host, port, match);
   const page = pickPage(targets, {
-    match: stringValue(parsed, "match") ?? null,
+    match,
     index: numberValue(parsed, "index") ?? null,
   });
   const session = await CdpSession.connect(
@@ -675,7 +667,7 @@ async function cmdDocs(
   });
   try {
     if (sub === "list") {
-      const listed = await listDocuments(board);
+      const listed = documentListView(await listDocuments(board));
       if (json) {
         emitJson(io, { port: board.port, page: redact(board.title), ...listed });
         return 0;
@@ -691,7 +683,7 @@ async function cmdDocs(
     }
 
     if (sub === "active") {
-      const active = await activeDocument(board);
+      const active = documentView(await activeDocument(board));
       if (json) {
         emitJson(io, { port: board.port, page: redact(board.title), active });
         return 0;
@@ -706,14 +698,16 @@ async function cmdDocs(
     }
 
     const timeoutSec = numberValue(parsed, "timeout");
-    const opened = await openDocument(board, {
-      name: stringValue(parsed, "name"),
-      uuid: stringValue(parsed, "uuid"),
-      kind: (kindText ?? "auto") as "pcb" | "sch" | "auto",
-      activate: !boolValue(parsed, "no-activate"),
-      wait: !boolValue(parsed, "no-wait"),
-      timeoutMs: timeoutSec === undefined ? undefined : Math.max(0, timeoutSec) * 1000,
-    });
+    const opened = openedDocumentView(
+      await openDocument(board, {
+        name: stringValue(parsed, "name"),
+        uuid: stringValue(parsed, "uuid"),
+        kind: (kindText ?? "auto") as "pcb" | "sch" | "auto",
+        activate: !boolValue(parsed, "no-activate"),
+        wait: !boolValue(parsed, "no-wait"),
+        timeoutMs: timeoutSec === undefined ? undefined : Math.max(0, timeoutSec) * 1000,
+      }),
+    );
     if (json) {
       emitJson(io, { port: board.port, page: redact(board.title), ...opened });
       return 0;

@@ -1,4 +1,4 @@
-import { CdpError, clipText, coerceText } from "./errors.ts";
+import { asCdpError, CdpError, clipText, coerceText } from "./errors.ts";
 import { redact } from "./redact.ts";
 import type { CdpSession } from "./session.ts";
 
@@ -105,17 +105,30 @@ interface EvalCallResult {
  * `document.querySelectorAll('.lc_modal_*')` 只会得到 0，看起来像「没有对话框」，
  * 实际是读错了 document。
  */
-export async function probeUiShell(session: CdpSession): Promise<UiShellProbePayload> {
+export async function probeUiShell(
+  session: CdpSession,
+  signal?: AbortSignal,
+): Promise<UiShellProbePayload> {
   let result: EvalCallResult;
   try {
-    result = await session.call<EvalCallResult>("Runtime.evaluate", {
-      expression: uiShellProbeExpression(),
-      returnByValue: true,
-      awaitPromise: true,
-    });
+    result = await session.call<EvalCallResult>(
+      "Runtime.evaluate",
+      {
+        expression: uiShellProbeExpression(),
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      signal,
+    );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new UiShellError(`顶层 UI 探测失败（页面不响应 Runtime.evaluate）：${clipText(message)}`);
+    const failure = asCdpError(error);
+    if (signal?.aborted || failure.code === "CANCELLED") {
+      // The local wait stopped; this does not attest remote quiescence.
+      throw new CdpError("CANCELLED", "已取消顶层 UI 探测的本地等待。", { exitCode: 3 });
+    }
+    throw new UiShellError(
+      `顶层 UI 探测失败（页面不响应 Runtime.evaluate）：${clipText(failure.message)}`,
+    );
   }
   if (result.exceptionDetails) {
     throw new UiShellError(

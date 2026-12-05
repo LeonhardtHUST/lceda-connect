@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { redact, redactDeep } from "../cdp/redact.ts";
 import { packageVersion } from "../core/version.ts";
 
 /**
@@ -14,6 +15,7 @@ export interface EvidenceInput {
   verb: string;
   ok: boolean;
   channel?: string | null;
+  /** Public verb result; project domain-specific data before calling this writer. */
   result?: unknown;
   attempts?: readonly unknown[];
   /** 版本指纹：reader_id / 通道 / 工具版本等；缺省由 writeEvidence 补。 */
@@ -68,13 +70,13 @@ export function writeEvidence(input: EvidenceInput, options: EvidenceOptions): E
   };
   const record = {
     verb: input.verb,
-    command: input.command ?? "",
+    command: redact(input.command ?? ""),
     at: input.at ?? now.toISOString(),
     version_fingerprint: fingerprint,
     ok: input.ok,
     channel: input.channel ?? "n/a",
-    attempts: input.attempts ?? [],
-    error: input.error ?? null,
+    attempts: redactDeep(input.attempts ?? []),
+    error: input.error === undefined ? null : redact(input.error),
     result: input.result ?? null,
   };
   const resultJson = path.join(folder, "result.json");
@@ -91,14 +93,14 @@ export function writeEvidence(input: EvidenceInput, options: EvidenceOptions): E
     "## 返回摘要",
     "",
     "```json",
-    clipJson(input.result),
+    clipJson(record.result),
     "```",
   ];
-  if (input.error) {
-    lines.push("", "## 错误", "", "```text", input.error, "```");
+  if (record.error) {
+    lines.push("", "## 错误", "", "```text", record.error, "```");
   }
-  if ((input.attempts ?? []).length > 0) {
-    lines.push("", "## 换路记录", "", "```json", clipJson(input.attempts, 2000), "```");
+  if (record.attempts.length > 0) {
+    lines.push("", "## 换路记录", "", "```json", clipJson(record.attempts, 2000), "```");
   }
   const evidenceMd = path.join(folder, "evidence.md");
   writeFileSync(evidenceMd, `${lines.join("\n")}\n`, "utf8");

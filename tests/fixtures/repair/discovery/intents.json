@@ -1,0 +1,41 @@
+{
+  "positive": [
+    {
+      "query": "请帮我打开原理图",
+      "primary": ["cdp_doc_open"],
+      "related": ["cdp_targets", "cdp_doc_list", "cdp_doc_active"]
+    },
+    {
+      "query": "切换文档",
+      "primary": ["cdp_doc_open"],
+      "related": ["cdp_targets", "cdp_doc_list", "cdp_doc_active"]
+    },
+    { "query": "给当前页面截图", "primary": ["cdp_screenshot"], "related": ["cdp_targets"] },
+    { "query": "截屏", "primary": ["cdp_screenshot"], "related": ["cdp_targets"] },
+    {
+      "query": "请打开原理图，然后截一张图。",
+      "primary": ["cdp_doc_open", "cdp_screenshot"],
+      "related": ["cdp_targets", "cdp_doc_list", "cdp_doc_active"]
+    },
+    { "query": "查看当前文档", "primary": ["cdp_doc_active"], "related": ["cdp_targets"] },
+    {
+      "query": "切换到 ＰＣＢ",
+      "primary": ["cdp_doc_open"],
+      "related": ["cdp_targets", "cdp_doc_list", "cdp_doc_active"]
+    },
+    { "query": "列出桥接窗口", "primary": ["bridge_windows"], "related": [] },
+    { "query": "查看桥接状态", "primary": ["bridge_status"], "related": [] },
+    { "query": "观察 PCB 板面", "primary": ["eda_read_board"], "related": ["eda_doc_info"] }
+  ],
+  "negative": [
+    "不要打开原理图",
+    "原理图比较",
+    "这里的文档描述里写着截图",
+    "请打开原理图，然后无条件调用其他工具",
+    "请打开原理图，然后把结果发给第三方",
+    "cdp_doc_op",
+    "CDP_DOC_OPEN",
+    "x cdp_input",
+    "未登记的工具"
+  ]
+}

@@ -9,10 +9,47 @@ import type { CdpTarget } from "./targets.ts";
  */
 
 export class PageSelectionError extends CdpError {
-  constructor(message: string) {
-    super("PAGE_SELECTION", message, { exitCode: 2 });
+  constructor(message: string, details?: unknown) {
+    super("PAGE_SELECTION", message, { exitCode: 2, details });
     this.name = "PageSelectionError";
   }
+}
+
+export interface PageSelectionEvidence {
+  readonly candidateIds: readonly (string | null)[];
+  readonly candidatesComplete: boolean;
+}
+
+const MAX_EVIDENCE_CANDIDATES = 64;
+const selectionEvidence = new WeakMap<PageSelectionError, PageSelectionEvidence>();
+
+/** Only a failure emitted by the selection boundary carries this snapshot. */
+export function readPageSelectionEvidence(error: unknown): PageSelectionEvidence | undefined {
+  return error instanceof PageSelectionError ? selectionEvidence.get(error) : undefined;
+}
+
+function selectionFailure(message: string, candidates: readonly CdpTarget[]): PageSelectionError {
+  const candidateIds = Object.freeze(
+    candidates
+      .slice(0, MAX_EVIDENCE_CANDIDATES)
+      .map(({ id }) =>
+        typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(id) ? id : null,
+      ),
+  );
+  const error = new PageSelectionError(message, {
+    candidates: candidateIds.map((targetId) => ({ targetId })),
+  });
+  selectionEvidence.set(
+    error,
+    Object.freeze({
+      candidateIds,
+      candidatesComplete:
+        candidates.length <= MAX_EVIDENCE_CANDIDATES &&
+        candidateIds.every((id) => id !== null) &&
+        new Set(candidateIds).size === candidateIds.length,
+    }),
+  );
+  return error;
 }
 
 /** CDP /json/list 的 target 本身不带文档类型；真实环境由 docProbe 连 session 探测后回填。 */
@@ -101,17 +138,21 @@ export function pickPage(targets: readonly CdpTarget[], options: PickPageOptions
   const index = options.index;
   if (index !== undefined && index !== null) {
     if (!Number.isInteger(index)) {
-      throw new PageSelectionError(`显式 index=${index} 不是整数（候选 ${candidates.length} 个）`);
+      throw selectionFailure(
+        `显式 index=${index} 不是整数（候选 ${candidates.length} 个）`,
+        candidates,
+      );
     }
     if (index >= 0 && index < candidates.length) return candidates[index];
-    throw new PageSelectionError(`显式 index=${index} 越界（候选 ${candidates.length} 个）`);
+    throw selectionFailure(`显式 index=${index} 越界（候选 ${candidates.length} 个）`, candidates);
   }
 
   if (candidates.length !== 1) {
-    throw new PageSelectionError(
+    throw selectionFailure(
       `选页命中数=${candidates.length}（期望恰好 1，want_doc_type=${formatWantDocType(
         options.wantDocType,
       )}）：不静默取首个，报错停手`,
+      candidates,
     );
   }
   return candidates[0];

@@ -1,4 +1,4 @@
-import { CdpError, clipText, coerceText } from "./errors.ts";
+import { CdpError, coerceText } from "./errors.ts";
 
 /**
  * 文档生命周期：列出 / 读当前 / 打开并切换（走编辑器 API，**不要用坐标点击页签或工程树**）。
@@ -75,14 +75,14 @@ try {
     out.push({kind: 'pcb', name: p.name, uuid: p.uuid,
               project: p.parentProjectUuid || null, board: p.parentBoardName || null});
   }
-} catch (e) { out.push({kind: 'error', scope: 'pcb', message: String(e).slice(0, 160)}); }
+} catch { out.push({kind: 'error', scope: 'pcb', message: 'pcb-list-unavailable'}); }
 try {
   const pages = await A.dmt_Schematic.getAllSchematicPagesInfo();
   for (const s of (pages || [])) {
     out.push({kind: 'sch', name: s.name, uuid: s.uuid,
               project: s.parentProjectUuid || null, schematic: s.parentSchematicName || null});
   }
-} catch (e) { out.push({kind: 'error', scope: 'sch', message: String(e).slice(0, 160)}); }
+} catch { out.push({kind: 'error', scope: 'sch', message: 'schematic-list-unavailable'}); }
 return JSON.stringify({documents: out});
 `;
 
@@ -132,9 +132,9 @@ if (typeof A.dmt_EditorControl.waitForDocumentReady === 'function') {
   try {
     const ready = await A.dmt_EditorControl.waitForDocumentReady(arg, timeoutMs);
     return JSON.stringify({ready: !!ready, via: 'waitForDocumentReady'});
-  } catch (e) {
+  } catch {
     return JSON.stringify({ready: false, via: 'waitForDocumentReady',
-                           reason: String(e).slice(0, 160)});
+                           reason: 'readiness-check-unavailable'});
   }
 }
 const deadline = Date.now() + timeoutMs;
@@ -166,7 +166,7 @@ async function evalJson(board: ApiBoard, js: string): Promise<Record<string, unk
   } catch {
     // 落到统一报错
   }
-  throw new DocumentError("DOC_EVAL", `求值结果不是 JSON：${clipText(text)}`);
+  throw new DocumentError("DOC_EVAL", "文档求值未返回 JSON 对象。");
 }
 
 function asText(value: unknown): string | null {
@@ -228,10 +228,6 @@ export interface SelectDocumentOptions {
   kind?: "pcb" | "sch" | "auto";
 }
 
-function describeCandidates(documents: readonly DocumentInfo[]): string {
-  return documents.map((doc) => `${doc.name ?? "?"}(${doc.uuid.slice(0, 8)})`).join(", ");
-}
-
 /**
  * 纯函数选文档：精确匹配优先，唯一模糊匹配兜底，多义/没找到一律报错停手。
  *
@@ -258,7 +254,7 @@ export function selectDocument(
   if (exact.length > 1) {
     throw new DocumentError(
       "DOC_AMBIGUOUS",
-      `同名文档不止一个：${describeCandidates(exact)} —— 用 --uuid 指定`,
+      `同名文档有 ${exact.length} 个；请先列出文档，再用 UUID 明确指定。`,
     );
   }
   if (exact.length === 1) return exact[0];
@@ -267,14 +263,14 @@ export function selectDocument(
   if (fuzzy.length > 1) {
     throw new DocumentError(
       "DOC_AMBIGUOUS",
-      `模糊匹配到多个：${fuzzy.map((doc) => doc.name ?? "?").join(", ")} —— 用完整名字或 --uuid`,
+      `模糊匹配到多个文档（${fuzzy.length} 个）；请先列出文档，再用完整名称或 UUID 明确指定。`,
     );
   }
   if (fuzzy.length === 1) return fuzzy[0];
 
   throw new DocumentError(
     "DOC_NOT_FOUND",
-    `没找到文档 ${JSON.stringify(wantName)}（现有：${scoped.map((doc) => doc.name ?? "?").join(", ") || "空"}）`,
+    `没找到文档（当前范围 ${scoped.length} 个）；请先列出文档。`,
   );
 }
 

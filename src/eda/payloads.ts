@@ -35,11 +35,14 @@ export const DRC_COORD_TOL_DEFAULT = 0.02;
 /** 读数器标识；参与四个指纹的盐与快照主键。跨版本不可比就靠它。 */
 export const READER_ID = "BOARD_READ_JS@v2";
 export const V1_READER_ID = "BOARD_READ_JS@v1";
+export const BOARD_OBSERVE_READER_ID = "BOARD_OBSERVE_JS@v1";
 
 /** 源仓库 `DOC_PROBE`：当前文档类型与 uuid（bridge 通道，`eda` 已注入）。 */
 export const DOC_PROBE_JS = String.raw`
-const d = await eda.dmt_SelectControl.getCurrentDocumentInfo();
-return d ? { type: d.documentType, uuid: d.uuid } : null;
+const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(d===null) return null;
+if(!d || typeof d!=="object" || Array.isArray(d)) throw new Error("Document probe unavailable");
+return {type:d.documentType,uuid:d.uuid};
 `;
 
 /** 源仓库 `DOC_PROBE_EXPR`：CDP 通道选页时用的独立表达式（自带 A 注入）。 */
@@ -172,6 +175,8 @@ return { before, after, result };
 /** 坐标比对注入点；本层未实现 targets，模块级常量一律渲染成 `null`。 */
 export const READOUT_TARGETS_TOKEN = "__P2P_TARGETS__";
 
+const READOUT_DRC_TOKEN = "__BOARD_READOUT_DRC__";
+
 const READOUT_JS_TEMPLATE = `
 const di = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null);
 const docType = (di && typeof di.documentType === 'number') ? di.documentType : null;
@@ -242,25 +247,7 @@ const readCheap = async () => {
   const nets = arr(await eda.pcb_Net.getAllNetsName().catch(() => null));
   return { lines: lines, vias: vias, comps: comps, pours: pours, nets: nets };
 };
-const readDrc = async () => {
-  const raw = arr(await eda.pcb_Drc.check(false, true, true).catch(() => null));
-  const out = { available: raw !== null, groups: null, leaves: [] };
-  if (raw === null) return out;
-  out.groups = [];
-  const walk = (node, groupName) => {
-    if (node && Array.isArray(node.list)) {
-      for (const child of node.list) walk(child, groupName);
-    } else if (node) {
-      out.leaves.push(packLeaf(node, groupName));
-    }
-  };
-  for (const c of raw) {
-    out.groups.push(scalars(c));
-    const gname = (c && c.name !== undefined && c.name !== null) ? String(c.name) : null;
-    walk(c, gname);
-  }
-  return out;
-};
+__BOARD_READOUT_DRC__
 // 丝印（P2）：只投影「回读是否一致」要判的六个字段，**文本与坐标原文只在本进程内**
 // 出现一次就交给 Python 折成哈希，绝不写进 state。
 // 兜底一律 null（不是 []）：null = 调用失败/没有文档，[] = 板上真没有丝印。
@@ -358,11 +345,42 @@ return {
 };
 `;
 
-/** 不注入坐标比对的读数器（与 Python 的 `BOARD_READ_JS_V2` 逐字一致）。 */
+const LEGACY_DRC_READOUT = `const readDrc = async () => {
+  const raw = arr(await eda.pcb_Drc.check(false, true, true).catch(() => null));
+  const out = { available: raw !== null, groups: null, leaves: [] };
+  if (raw === null) return out;
+  out.groups = [];
+  const walk = (node, groupName) => {
+    if (node && Array.isArray(node.list)) {
+      for (const child of node.list) walk(child, groupName);
+    } else if (node) {
+      out.leaves.push(packLeaf(node, groupName));
+    }
+  };
+  for (const c of raw) {
+    out.groups.push(scalars(c));
+    const gname = (c && c.name !== undefined && c.name !== null) ? String(c.name) : null;
+    walk(c, gname);
+  }
+  return out;
+};`;
+
+/** Legacy source fixture, not an approved fixed read. DRC can change editor state. */
 export const BOARD_READ_JS_V2: string = READOUT_JS_TEMPLATE.replace(
   READOUT_TARGETS_TOKEN,
   () => "null",
-);
+).replace(READOUT_DRC_TOKEN, () => LEGACY_DRC_READOUT);
+
+/** Fixed observation only: no DRC execution and no caller-provided source or parameters. */
+export const BOARD_OBSERVE_JS: string = READOUT_JS_TEMPLATE.replace(
+  READOUT_TARGETS_TOKEN,
+  () => "null",
+)
+  .replace(
+    READOUT_DRC_TOKEN,
+    () => "const readDrc = async () => ({ available: false, groups: null, leaves: [] });",
+  )
+  .replaceAll(`'${READER_ID}'`, () => JSON.stringify(BOARD_OBSERVE_READER_ID));
 
 /** 写前快照版：只把 pour API 的拼接写法换成点号，其余逐字相同。 */
 export const BOARD_READ_JS_V2_SNAPSHOT: string = BOARD_READ_JS_V2.replace(

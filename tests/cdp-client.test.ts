@@ -7,7 +7,7 @@ import vm from "node:vm";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { expect, test } from "vite-plus/test";
+import { expect, test, vi } from "vite-plus/test";
 
 import {
   Board,
@@ -99,6 +99,10 @@ interface FakeCdpOptions {
   ignoreEvaluate?: boolean;
   /** 顶层 UI 探测返回的挂载点。 */
   uiMarkers?: string[];
+  malformedTargetRow?: boolean;
+  fixedUiReadError?: boolean;
+  fixedUiReadReply?: Record<string, unknown>;
+  fixedUiGuards?: boolean[];
   /** 供定向输入走真实回环 HTTP/WS；仍然不运行任何客户端。 */
   inputMethods?: string[];
   inputGuardFailure?: unknown;
@@ -140,6 +144,14 @@ function evaluateReply(
         },
       },
     };
+  }
+  if (expression === "document.readyState") {
+    return options.fixedUiReadError
+      ? { id, result: { exceptionDetails: { text: "Synthetic fixed read failed" } } }
+      : {
+          id,
+          result: { result: options.fixedUiReadReply ?? { type: "string", value: "complete" } },
+        };
   }
   if (expression.includes("document.title")) {
     return { id, result: { result: { type: "string", value: "Fake EDA" } } };
@@ -215,13 +227,16 @@ async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCdpServer
                   webSocketDebuggerUrl: `ws://127.0.0.1:${serverPort}/devtools/page/${INPUT_TEST_TARGET}`,
                 },
               ]
-            : FAKE_TARGETS.map((target) => ({
-                ...target,
-                webSocketDebuggerUrl:
-                  target.id === "PAGE-1"
-                    ? `ws://127.0.0.1:${serverPort}/devtools/page/PAGE-1`
-                    : undefined,
-              })),
+            : [
+                ...FAKE_TARGETS.map((target) => ({
+                  ...target,
+                  webSocketDebuggerUrl:
+                    target.id === "PAGE-1"
+                      ? `ws://127.0.0.1:${serverPort}/devtools/page/PAGE-1`
+                      : undefined,
+                })),
+                ...(options.malformedTargetRow ? [null] : []),
+              ],
         ),
       );
       return;
@@ -267,7 +282,7 @@ async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCdpServer
         const request2 = JSON.parse(frame.payload.toString("utf8")) as {
           id: number;
           method: string;
-          params?: { expression?: string; format?: string };
+          params?: { expression?: string; format?: string; throwOnSideEffect?: boolean };
         };
         if (options.inputMethods) {
           options.inputMethods.push(request2.method);
@@ -315,6 +330,9 @@ async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCdpServer
         }
         if (request2.method === "Runtime.evaluate") {
           evaluateCount += 1;
+          if (request2.params?.expression === "document.readyState") {
+            options.fixedUiGuards?.push(request2.params.throwOnSideEffect === true);
+          }
           if (options.ignoreEvaluate) continue;
           if (options.pingBeforeResponse) {
             socket.write(encodeWsFrame(WS_OPCODE.ping, Buffer.from("hb")));
@@ -495,6 +513,56 @@ test("Session 超时抛 CDP_TIMEOUT", async () => {
   }
 });
 
+test("CDP 会话区分未开始的取消与本地发送后收不到回包", async () => {
+  const close = vi.fn();
+  const sendText = vi.fn((_text: string, beforeDispatch?: () => void) => beforeDispatch?.());
+  const recvText = vi.fn((signal?: AbortSignal) => {
+    if (!signal) throw new Error("Fixture requires the call signal");
+    return new Promise<string>((_resolve, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  const connect = vi
+    .spyOn(WsClient, "connect")
+    .mockResolvedValue({ sendText, recvText, close } as unknown as WsClient);
+  try {
+    const session = await CdpSession.connect("ws://127.0.0.1:49185/devtools/page/fixture", {
+      timeoutMs: 1000,
+    });
+    try {
+      await expect(session.call("Page.enable", {}, AbortSignal.abort())).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(recvText).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+
+      const controller = new AbortController();
+      const pending = session.call("Page.enable", {}, controller.signal);
+      // The fake does not write a socket. Its dispatch callback and receive queue are local gates.
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({
+        code: "CANCELLED",
+        dispatch: "unknown",
+        details: { requestId: 1, sessionEpoch: session.sessionEpoch, retrySafe: false },
+      });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sendText.mock.calls[0]![0])).toEqual({
+        id: 1,
+        method: "Page.enable",
+        params: {},
+      });
+      expect(recvText).toHaveBeenCalledExactlyOnceWith(controller.signal);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      session.close();
+    }
+  } finally {
+    connect.mockRestore();
+  }
+});
+
 // ─── 发现 ────────────────────────────────────────────────────────────
 
 test("discover 只认同时带 Browser 与 Protocol-Version 的返回，uuid 匹配优先", async () => {
@@ -562,8 +630,9 @@ test("host 会话保持实际端口与 UUID，不回退到其它 profile 或扫�
   }
 });
 
-test("端到端：discover → Session → Runtime.evaluate，api/ui 两种上下文", async () => {
-  const server = await startFakeCdp();
+test("端到端：底层传输和专用读板保留，受限求值只派发固定 UI 读取", async () => {
+  const fixedUiGuards: boolean[] = [];
+  const server = await startFakeCdp({ fixedUiGuards });
   try {
     const endpoint = await resolveEndpoint(DEFAULT_CDP_HOST, {
       port: server.port,
@@ -596,14 +665,25 @@ test("端到端：discover → Session → Runtime.evaluate，api/ui 两种上�
     try {
       const apiPlan = planEval({ apiBody: "return 42;" });
       expect(apiPlan.wantDocType).toBe("pcb");
-      const apiOutcome = await evaluateInContext(apiSession, apiPlan);
-      expect(apiOutcome.value).toBe(42);
+      const before = server.evaluateCount();
+      await expect(evaluateInContext(apiSession, apiPlan)).rejects.toMatchObject({
+        code: "TRANSPORT_WRITE_RESTRICTED",
+      });
+      await expect(
+        evaluateInContext(apiSession, planEval({ context: "ui", expression: "document.title" })),
+      ).rejects.toMatchObject({ code: "TRANSPORT_WRITE_RESTRICTED" });
+      expect(server.evaluateCount()).toBe(before);
 
-      const uiPlan = planEval({ context: "ui", expression: "document.title" });
+      const uiPlan = planEval({ context: "ui", expression: "document.readyState" });
       expect(uiPlan.wantDocType).toBeNull();
-      expect(uiPlan.expression).toBe("document.title");
-      const uiOutcome = await evaluateInContext(apiSession, uiPlan);
-      expect(uiOutcome.value).toBe("Fake EDA");
+      expect(uiPlan.expression).toBe("document.readyState");
+      const reading = evaluateInContext(apiSession, uiPlan);
+      // The probe is asynchronous; dispatch must keep the original admitted value.
+      uiPlan.expression = "document.title";
+      const uiOutcome = await reading;
+      expect(uiOutcome).toEqual({ value: "complete", type: "string" });
+      expect(server.evaluateCount()).toBe(before + 2);
+      expect(fixedUiGuards).toEqual([true]);
     } finally {
       apiSession.close();
     }
@@ -665,17 +745,18 @@ test("frame 树：Page.getFrameTree 压平并保留层级", async () => {
   }
 });
 
-test("Runtime.evaluate 抛异常时转成 EvalError", async () => {
-  const server = await startFakeCdp();
+test("已准入的固定 UI 读取异常转成 EvalError", async () => {
+  const server = await startFakeCdp({ fixedUiReadError: true });
   try {
     const session = await CdpSession.connect(`ws://127.0.0.1:${server.port}/devtools/page/PAGE-1`, {
       timeoutMs: 3000,
     });
     try {
-      const plan = planEval({ expression: "throw-me" });
+      const plan = planEval({ context: "ui", expression: "document.readyState" });
       const error = await catchError(() => evaluateInContext(session, plan));
       expect(error).toBeInstanceOf(EvalError);
-      expect(errorMessage(error)).toContain("throw-me");
+      expect(errorMessage(error)).toBe("固定 CDP 读取返回求值异常。");
+      expect(JSON.stringify(error)).not.toContain("Synthetic fixed read failed");
     } finally {
       session.close();
     }
@@ -873,9 +954,9 @@ test("hasSideEffects 命中黑名单模式，只读表达式放行", () => {
     expect(hasSideEffects(expression)).toBe(true);
   }
   expect(hasSideEffects("document.title")).toBe(false);
-  // 严格白名单下比较表达式也无法证明只读，需要用户确认。
+  // 未登记的比较表达式和空输入都不是可证明的只读指令。
   expect(hasSideEffects("a.value === b")).toBe(true);
-  expect(hasSideEffects("")).toBe(false);
+  expect(hasSideEffects("")).toBe(true);
   expect(SIDE_EFFECT_PATTERNS.length).toBeGreaterThanOrEqual(14);
 });
 
@@ -897,10 +978,13 @@ test("uiShell 判据：至少命中两个挂载点，href 脱敏在错误文案�
       timeoutMs: 3000,
     });
     try {
-      const plan = planEval({ context: "ui", expression: "document.title" });
+      const plan = planEval({ context: "ui", expression: "document.readyState" });
       const error = await catchError(() => evaluateInContext(session, plan));
       expect(error).toBeInstanceOf(UiShellError);
       expect((error as CdpError).code).toBe("UI_SHELL");
+      expect(errorMessage(error)).toContain("token=<REDACTED>");
+      expect(errorMessage(error)).not.toContain("SECRET");
+      expect(server.evaluateCount()).toBe(1);
     } finally {
       session.close();
     }
@@ -1114,6 +1198,8 @@ test("cdp-client CLI：help 与用法错误不连接客户端", async () => {
   expect(await runCdpClientCommand(["help"], helpIo, {})).toBe(0);
   expect(helpIo.lines.join("\n")).toContain("discover");
   expect(helpIo.lines.join("\n")).toContain("cdp start");
+  expect(helpIo.lines.join("\n")).toContain("不能放宽读取限制");
+  expect(helpIo.lines.join("\n")).toContain('eval --context ui --expr "document.readyState"');
 
   const shotIo = createMemoryIo();
   expect(await runCdpClientCommand(["shot"], shotIo, {})).toBe(1);
@@ -1126,6 +1212,136 @@ test("cdp-client CLI：help 与用法错误不连接客户端", async () => {
   const badActionIo = createMemoryIo();
   expect(await runCdpClientCommand(["nope"], badActionIo, {})).toBe(1);
   expect(badActionIo.errors.join("\n")).toContain("不认识的 cdp-client 动作");
+});
+
+test("CLI 固定读取在发现前拒绝不支持的求值和敏感读取", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not discover"));
+  const connect = vi.spyOn(CdpSession, "connect").mockRejectedValue(new Error("must not connect"));
+  try {
+    const cases = [
+      { flags: ["--api", "return 42;"], code: "TRANSPORT_WRITE_RESTRICTED" },
+      {
+        flags: ["--context", "ui", "--expr", "document.title", "--allow-side-effects"],
+        code: "TRANSPORT_WRITE_RESTRICTED",
+      },
+      {
+        flags: ["--context", "ui", "--expr", "document.cookie", "--allow-side-effects"],
+        code: "SENSITIVE_READ_DENIED",
+      },
+    ];
+    for (const { flags, code } of cases) {
+      const io = createMemoryIo();
+      expect(await runCdpClientCommand(["eval", "--json", ...flags], io, {})).toBe(3);
+      expect(JSON.parse(io.lines.join("\n"))).toMatchObject({ ok: false, error: code });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    connect.mockRestore();
+    fetch.mockRestore();
+  }
+});
+
+test("CLI 固定读取只接受 by-value 状态，不回显错误的对端字段", async () => {
+  const positive = { type: "string", value: "complete", description: "synthetic-remote-marker" };
+  const described = { type: "string", description: "complete", preview: "synthetic-remote-marker" };
+  const payload = { type: "string", value: "synthetic-remote-marker" };
+  const wrongType = { type: "synthetic-remote-marker", value: "complete" };
+  for (const reply of [positive, described, payload, wrongType]) {
+    const guards: boolean[] = [];
+    const fake = await startFakeCdp({ fixedUiReadReply: reply, fixedUiGuards: guards });
+    try {
+      const io = createMemoryIo();
+      const status = await runCdpClientCommand(
+        [
+          "eval",
+          "--context",
+          "ui",
+          "--expr",
+          "document.readyState;",
+          "--port",
+          String(fake.port),
+          "--json",
+        ],
+        io,
+        {},
+      );
+      const stdout = io.lines.join("\n");
+      expect(stdout).not.toContain("synthetic-remote-marker");
+      expect(guards).toEqual([true]);
+      if (reply === positive) {
+        expect(status).toBe(0);
+        expect(JSON.parse(stdout)).toMatchObject({
+          expression: "document.readyState",
+          value: "complete",
+          type: "string",
+        });
+      } else {
+        expect(status).toBe(4);
+        expect(JSON.parse(stdout)).toMatchObject({ ok: false, error: "CDP_FIXED_READ_INVALID" });
+      }
+    } finally {
+      await fake.close();
+    }
+  }
+});
+
+test("残缺选页快照不会被 CLI 成功列出，也不会触发 CLI 或 MCP 连接", async () => {
+  const fake = await startFakeCdp({ malformedTargetRow: true });
+  const connect = vi.spyOn(CdpSession, "connect").mockRejectedValue(new Error("must not connect"));
+  try {
+    for (const args of [
+      ["targets"],
+      ["frames", "--index", "0"],
+      ["shot", "--index", "0", "--out", "unused-fixture-error.png"],
+      ["eval", "--index", "0", "--context", "ui", "--expr", "document.readyState"],
+    ]) {
+      const io = createMemoryIo();
+      const rc = await runCdpClientCommand(
+        [...args, "--port", String(fake.port), "--json"],
+        io,
+        {},
+      );
+      expect(rc, args[0]).toBe(2);
+      expect(JSON.parse(io.lines.join("\n"))).toMatchObject({
+        error: "CDP_TARGET_LIST_INCOMPLETE",
+      });
+    }
+    const tool = cdpTools.find(({ name }) => name === "cdp_eval")!;
+    const mcp = await invokeTool(
+      tool,
+      { context: "ui", expression: "document.readyState", port: fake.port, index: 0 },
+      { cfg: loadConfig({}), env: {} },
+    );
+    expect(mcp.isError).toBe(true);
+    expect(mcp.structuredContent).toMatchObject({ error: "CDP_TARGET_LIST_INCOMPLETE" });
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    connect.mockRestore();
+    await fake.close();
+  }
+});
+
+test("取消固定读取的顶层探针等待时不发送第二次求值", async () => {
+  const controller = new AbortController();
+  const call = vi.fn((_method: string, _params: unknown, signal?: AbortSignal) => {
+    expect(signal).toBe(controller.signal);
+    return new Promise((_resolve, reject) => {
+      signal?.addEventListener(
+        "abort",
+        () => reject(new CdpError("CANCELLED", "fixture wait aborted")),
+        { once: true },
+      );
+    });
+  });
+  const session = { call } as unknown as CdpSession;
+  const plan = planEval({ context: "ui", expression: "document.readyState" });
+  const diagnostic = expect(
+    evaluateInContext(session, plan, controller.signal),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  controller.abort();
+  await diagnostic;
+  expect(call).toHaveBeenCalledTimes(1);
 });
 
 test("cdp input：帮助可用，缺确认及歧义参数在连接前被拒绝", async () => {
@@ -1351,7 +1567,8 @@ test("cdp_discover 工具走本地假服务；没有端点时返回 CDP_NOT_FOUN
     };
     expect(payload.found).toBe(true);
     expect(payload.endpoint).toBe(`http://127.0.0.1:${server.port}`);
-    expect(payload.webSocketDebuggerUrl).toContain(FAKE_UUID);
+    expect(payload.webSocketDebuggerUrl).toBe("<REDACTED>");
+    expect(payload.webSocketDebuggerUrl).not.toContain(FAKE_UUID);
 
     const missing = await invokeTool(
       tool,
@@ -1371,13 +1588,36 @@ test("cdp_eval 与 cdp_doc_open 的领域错误在连接客户端之前返回", 
   const evalTool = cdpTools.find((tool) => tool.name === "cdp_eval");
   expect(evalTool).toBeDefined();
   if (!evalTool) return;
-  const evalResult = await invokeTool(
-    evalTool,
-    { expression: "document.body.innerHTML = 'x'" },
-    ctx,
-  );
-  expect(evalResult.isError).toBe(true);
-  expect(evalResult.content[0]?.text).toContain("CONFIRM_REQUIRED");
+  for (const confirm of [undefined, true]) {
+    const evalResult = await invokeTool(evalTool, { expression: "return 42;", confirm }, ctx);
+    expect(evalResult.isError).toBe(true);
+    expect(evalResult.content[0]?.text).toContain("TRANSPORT_WRITE_RESTRICTED");
+  }
+
+  const connect = vi.spyOn(CdpSession, "connect").mockRejectedValue(new Error("must not connect"));
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not discover"));
+  try {
+    const uiChange = await invokeTool(
+      evalTool,
+      {
+        expression: "document.title = 'synthetic-title'",
+        context: "ui",
+        confirm: true,
+        allowSideEffects: true,
+      },
+      ctx,
+    );
+    expect(uiChange.isError).toBe(true);
+    expect(JSON.parse(uiChange.content[0]?.text ?? "{}")).toHaveProperty(
+      "error",
+      "TRANSPORT_WRITE_RESTRICTED",
+    );
+    expect(connect).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    connect.mockRestore();
+    fetch.mockRestore();
+  }
 
   const docTool = cdpTools.find((tool) => tool.name === "cdp_doc_open");
   expect(docTool).toBeDefined();

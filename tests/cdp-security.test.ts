@@ -8,6 +8,7 @@ import { expect, test, vi } from "vite-plus/test";
 
 import { bridgeExecuteTool } from "../src/bridge/mcpTools.ts";
 import { BRIDGE_MAX_CODE_BYTES } from "../src/bridge/protocol.ts";
+import { runCdpClientCommand } from "../src/cdp/cli.ts";
 import {
   cdpDiscoverTool,
   cdpEvalTool,
@@ -16,7 +17,11 @@ import {
 } from "../src/cdp/mcpTools.ts";
 import { redact, SENSITIVE_PARAMS } from "../src/cdp/redact.ts";
 import { CdpSession } from "../src/cdp/session.ts";
-import { classifyEval, stripJavaScriptLiterals } from "../src/cdp/sideEffects.ts";
+import {
+  classifyEval,
+  prepareRegisteredRead,
+  stripJavaScriptLiterals,
+} from "../src/cdp/sideEffects.ts";
 import { decodeWsFrame, encodeWsFrame, WS_OPCODE, WsClient } from "../src/cdp/wsClient.ts";
 import { runCdpAction, writePidRecord } from "../src/commands/cdp.ts";
 import { loadConfig } from "../src/core/config.ts";
@@ -41,53 +46,32 @@ vi.mock("../src/core/exec.ts", async (importOriginal) => ({
   run: processMocks.run,
 }));
 
-const requiresConfirm = [
-  "A.pcb_PrimitiveLine.delete(...)",
-  "A.pcb_Document.autoRouting(...)",
-  "const x=A; x.pcb_Document.getCurrentProjectInfo()",
-  'A["pcb_Document"]',
-  "globalThis.eda",
-  'location="https://example.invalid"',
-  "A.x.getY().then(x=>x.delete())",
-  "A.x.getY().setThing()",
-  String.raw`\u0041.pcb_Document.autoRouting()`,
-  "with(A.x.getY()){autoRouting()}",
-  "A.x.getY(),sideEffect()",
-  "sideEffect`x`",
-  "Object.assign(document.body,{innerHTML:1})",
-  "tag`x`",
-  "A.x.getY(()=>1)",
-  "A.x.getY({innerHTML:1})",
-  "A.x.getY(innerHTML)",
-  "A.x.getY(); sideEffect()",
-  "A.x.getY()\nsideEffect()",
-  "A.x.getY();;",
-  "document.body",
-  "document.title + 1",
-  "document.title.x",
-  'A.x.getY("/*") ; sideEffect()',
-];
-
-test("classifyEval 与 cdp_eval 对 API 绕过一律要求确认", async () => {
-  for (const expression of requiresConfirm) {
-    expect(classifyEval(expression).readonly, expression).toBe(false);
-    expect(classifyEval(expression).reasons.length, expression).toBeGreaterThan(0);
-    const result = await invokeTool(cdpEvalTool, { expression }, { cfg: loadConfig({}), env: {} });
-    expect(result.isError, expression).toBe(true);
-    expect(result.content[0]?.text).toContain("CONFIRM_REQUIRED");
-    expect(result.content[0]?.text).toContain("reasons");
+test("分类与派发分开：未登记 API 即使确认也不连接", async () => {
+  const expression = "A.fixture.getUnknownValue()";
+  const classification = classifyEval(expression, "api");
+  expect(classification).toMatchObject({ readonly: false, code: "unknown_method" });
+  expect(classification.reasons).not.toHaveLength(0);
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not discover"));
+  try {
+    for (const confirm of [false, true]) {
+      const result = await invokeTool(
+        cdpEvalTool,
+        { expression, confirm },
+        { cfg: loadConfig({}), env: {} },
+      );
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: "TRANSPORT_WRITE_RESTRICTED" });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
   }
 });
 
-test("classifyEval 只放行严格白名单：document 只读属性、单条查询、纯 JSON", () => {
-  const allowed = [
+test("分类器仅识别登记的方法与字面值，文档 URL 必须经过投影", () => {
+  for (const expression of [
     "document.title",
-    "document.URL",
-    "document.documentURI",
     "document.readyState",
-    "A.dmt_Project.getCurrentProjectInfo()",
-    'A.x.getY("quoted value")',
-    "eda.api.getCurrentProjectInfo()",
     "return await A.pcb_Net.getAllNets();",
     "await A.pcb_Net.getAllNets()",
     "123",
@@ -96,22 +80,41 @@ test("classifyEval 只放行严格白名单：document 只读属性、单条查�
     '{"a":1}',
     '[1,"x"]',
     '"plain string"',
-    'A.x.getY(") ; sideEffect()")',
-    "/* comment */ A.x.getY(/* args */) // tail",
-  ];
-  for (const expression of allowed) {
+  ]) {
     expect(classifyEval(expression).readonly, expression).toBe(true);
   }
+  for (const expression of ["document.URL", "document.documentURI"]) {
+    expect(classifyEval(expression, "ui")).toMatchObject({
+      readonly: false,
+      code: "registered_read",
+    });
+    const plan = prepareRegisteredRead(expression, "ui");
+    expect(plan).toMatchObject({ ok: true, verb: expression });
+    if (!plan.ok) throw new Error("missing registered read");
+    expect(plan.sanitize("https://example.test/editor?token=SYNTHETIC_TOKEN&view=pcb")).toBe(
+      "https://example.test",
+    );
+  }
+  expect(classifyEval('A.fixture.getValue("quoted value")', "api")).toMatchObject({
+    readonly: false,
+    code: "unknown_method",
+  });
+  expect(classifyEval("eda.pcb_Net.getAllNets()", "api")).toMatchObject({
+    readonly: false,
+    code: "unsupported_expression",
+  });
 });
 
-test("classifyEval 剥离注释但不吞字符串，多语句与比较表达式默认拒绝", () => {
+test("注释剥离仅用于诊断，不扩大分类器的受限读取语法", () => {
   const expression = `
     // fetch('/bad')
     /* document.cookie */
     return await A.pcb_Net.getAllNets();
   `;
-  expect(classifyEval(expression).readonly).toBe(true);
+  expect(classifyEval(expression).readonly).toBe(false);
   expect(stripJavaScriptLiterals(expression)).not.toContain("fetch");
+  expect(classifyEval("return await A.pcb_Net.getAllNets();", "api").readonly).toBe(true);
+  expect(classifyEval("A.pcb_Net.getAllNets().length", "api").readonly).toBe(false);
 
   // 字符串语句 + return await 是多语句，旧实现的宽容口径不再放行。
   const multiStatement = `
@@ -131,14 +134,24 @@ test("classifyEval 剥离注释但不吞字符串，多语句与比较表达式�
   expect(classifyEval('`${fetch("/x")}`').readonly).toBe(false);
 });
 
-test("JS Unicode 行终止符不能把后续代码藏进行注释", async () => {
-  for (const terminator of ["\u2028", "\u2029"]) {
-    const expression = `document.title // comment${terminator};globalThis.hit=true`;
-    expect(classifyEval(expression).readonly).toBe(false);
-    expect(stripJavaScriptLiterals(expression)).toContain("globalThis.hit=true");
-    const result = await invokeTool(cdpEvalTool, { expression }, { cfg: loadConfig({}), env: {} });
-    expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toContain("CONFIRM_REQUIRED");
+test("诊断保留 Unicode 行终止符后的表达式，分类器拒绝多语句", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not discover"));
+  try {
+    for (const terminator of ["\u2028", "\u2029"]) {
+      const expression = `document.title // comment${terminator};document.readyState`;
+      expect(classifyEval(expression, "ui").readonly).toBe(false);
+      expect(stripJavaScriptLiterals(expression)).toContain("document.readyState");
+      const response = await invokeTool(
+        cdpEvalTool,
+        { context: "ui", expression },
+        { cfg: loadConfig({}), env: {} },
+      );
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({ error: "TRANSPORT_WRITE_RESTRICTED" });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
   }
 });
 
@@ -154,7 +167,7 @@ test("redact 大小写不敏感、先解码并覆盖扩展敏感名单", () => {
   );
 });
 
-test("cdp_discover 和 cdp_targets 只公开白名单并脱敏 URL", async () => {
+test("CDP discover、targets 的 MCP 和 CLI 都只公开白名单并脱敏 URL", async () => {
   const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const requestUrl =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -185,15 +198,89 @@ test("cdp_discover 和 cdp_targets 只公开白名单并脱敏 URL", async () =>
     const ctx = { cfg: loadConfig({}), env: {} };
     const discovered = JSON.stringify(await cdpDiscoverTool.run({ port: 9222 }, ctx));
     const targets = JSON.stringify(await cdpTargetsTool.run({ port: 9222 }, ctx));
-    for (const output of [discovered, targets]) {
+    const cliViews: string[] = [];
+    for (const verb of ["discover", "targets"]) {
+      for (const json of [false, true]) {
+        const io = createMemoryIo();
+        expect(
+          await runCdpClientCommand([verb, "--port", "9222", ...(json ? ["--json"] : [])], io, {}),
+        ).toBe(0);
+        const rendered = io.lines.join("\n");
+        expect(rendered).toContain("9222");
+        if (json) cliViews.push(JSON.stringify(JSON.parse(rendered)));
+        else expect(rendered).not.toMatch(/ws:\/\/|hidden|never|secret/);
+      }
+    }
+    for (const output of [discovered, targets, ...cliViews]) {
       expect(output).not.toContain("devtoolsFrontendUrl");
       expect(output).not.toContain("extra");
       expect(output).not.toContain("secret");
       expect(output).not.toContain("hidden");
-      expect(output).toContain("<REDACTED>");
+      expect(output).toContain('"webSocketDebuggerUrl":"<REDACTED>"');
+      expect(output).not.toContain("ws://127.0.0.1:9222");
     }
+    expect(targets).toContain("AUTH=<REDACTED>");
   } finally {
     fetchMock.mockRestore();
+  }
+});
+
+test("CLI frames 文本和 JSON 投影不回显对端标签、URL 中的敏感值", async () => {
+  const port = 9222;
+  const marker = "synthetic-frame-view-marker";
+  const socket = `ws://127.0.0.1:${port}/devtools/page/PAGE-1`;
+  const url = `https://example.test/pcb?view=pcb&token=${marker}`;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    return new URL(String(input)).pathname === "/json/list"
+      ? Response.json([
+          {
+            type: "page",
+            id: "PAGE-1",
+            title: "Public project",
+            url,
+            webSocketDebuggerUrl: socket,
+          },
+        ])
+      : Response.json({ Browser: "Fixture", "Protocol-Version": "1.3" });
+  });
+  const close = vi.fn();
+  const call = vi.fn(async (method: string) =>
+    method === "Page.getFrameTree" ? { frameTree: { frame: { name: `Board ${url}`, url } } } : {},
+  );
+  const connect = vi
+    .spyOn(CdpSession, "connect")
+    .mockResolvedValue({ call, close } as unknown as CdpSession);
+  try {
+    for (const json of [false, true]) {
+      const io = createMemoryIo();
+      expect(
+        await runCdpClientCommand(
+          ["frames", "--port", String(port), "--match", "Public", ...(json ? ["--json"] : [])],
+          io,
+          {},
+        ),
+      ).toBe(0);
+      const rendered = io.lines.join("\n");
+      expect(rendered).not.toContain(marker);
+      expect(rendered).toContain("Board https://example.test/pcb?view=pcb&token=<REDACTED>");
+      if (json)
+        expect(JSON.parse(rendered)).toMatchObject({
+          page: { title: "Public project" },
+          frames: [{ depth: 0 }],
+        });
+    }
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(connect).toHaveBeenCalledWith(socket);
+    expect(call.mock.calls.map(([method]) => method)).toEqual([
+      "Page.enable",
+      "Page.getFrameTree",
+      "Page.enable",
+      "Page.getFrameTree",
+    ]);
+    expect(close).toHaveBeenCalledTimes(2);
+  } finally {
+    connect.mockRestore();
+    fetch.mockRestore();
   }
 });
 
@@ -296,6 +383,25 @@ test("WebSocket 未消费消息队列超过 1024 条时断开", async () => {
   socket.emit("data", Buffer.concat(Array.from({ length: 1025 }, () => frame)));
   await expect(client.recvText()).rejects.toMatchObject({ code: "WS_PROTOCOL" });
   expect(closeCode(socket)).toBe(1002);
+});
+
+test("CDP 协议诊断不回显非 JSON 帧原文", async () => {
+  const { client, socket } = clientFixture();
+  const connect = vi.spyOn(WsClient, "connect").mockResolvedValue(client);
+  const marker = "PUBLIC_PROTOCOL_TEST_MARKER";
+  try {
+    const session = await CdpSession.connect("ws://127.0.0.1:9222/page");
+    const message = `not-json ${marker}`;
+    const read = session.call("Page.enable").catch((error: unknown) => error);
+    socket.emit("data", encodeWsFrame(WS_OPCODE.text, Buffer.from(message)));
+    const error = await read;
+    expect(error).toMatchObject({ code: "CDP_PROTOCOL" });
+    expect((error as Error).message).toContain(`${message.length} 字节`);
+    expect((error as Error).message).not.toContain(marker);
+    session.close();
+  } finally {
+    connect.mockRestore();
+  }
 });
 
 test("CDP 正在等待的求值被取消时立即返回 ToolError CANCELLED", async () => {

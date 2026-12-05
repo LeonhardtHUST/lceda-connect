@@ -1,4 +1,6 @@
+import { WRITE_RESTRICTION } from "../bridge/protocol.ts";
 import { CdpError, clipText } from "./errors.ts";
+import { prepareRegisteredRead } from "./sideEffects.ts";
 import { probeUiShell } from "./uiShell.ts";
 import type { CdpSession } from "./session.ts";
 
@@ -12,6 +14,11 @@ import type { CdpSession } from "./session.ts";
  *
  * 两条 context 的选页都必须唯一（由 pickPage 保证），`ui` 还要先过顶层 UI 判据。
  */
+
+const FIXED_UI_VALUES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["document.readyState", new Set(["loading", "interactive", "complete"])],
+  ["document.visibilityState", new Set(["visible", "hidden"])],
+]);
 
 export const EVAL_CONTEXTS = ["api", "ui"] as const;
 export type EvalContext = (typeof EVAL_CONTEXTS)[number];
@@ -88,6 +95,19 @@ export function planEval(options: EvalPlanOptions = {}): EvalPlan {
   return { context, expression, wantDocType: "pcb" };
 }
 
+/** Shared pre-connection admission for public compatibility adapters. Does not use consent flags. */
+export function prepareFixedUiEval(options: EvalPlanOptions): EvalPlan {
+  const plan = planEval(options);
+  const prepared = prepareRegisteredRead(plan.expression, plan.context);
+  if (!prepared.ok && prepared.code === "sensitive_read") {
+    throw new CdpError("SENSITIVE_READ_DENIED", "普通工具调用不允许读取敏感值。", { exitCode: 3 });
+  }
+  if (!prepared.ok || plan.context !== "ui" || !FIXED_UI_VALUES.has(prepared.source)) {
+    throw new CdpError("TRANSPORT_WRITE_RESTRICTED", WRITE_RESTRICTION, { exitCode: 3 });
+  }
+  return { ...plan, expression: prepared.source };
+}
+
 export interface EvalOutcome {
   value: unknown;
   type?: string;
@@ -103,6 +123,7 @@ export async function evaluateExpression(
   session: CdpSession,
   expression: string,
   signal?: AbortSignal,
+  options: { readOnly?: boolean; requireOwnValue?: boolean } = {},
 ): Promise<EvalOutcome> {
   const result = await session.call<Record<string, unknown>>(
     "Runtime.evaluate",
@@ -110,11 +131,19 @@ export async function evaluateExpression(
       expression,
       returnByValue: true,
       awaitPromise: true,
+      ...(options.readOnly ? { throwOnSideEffect: true } : {}),
     },
     signal,
   );
+  if (
+    options.requireOwnValue &&
+    (result === null || typeof result !== "object" || Array.isArray(result))
+  ) {
+    throw new CdpError("CDP_FIXED_READ_INVALID", "固定 CDP 读取没有返回有效结果对象。");
+  }
   const exception = result.exceptionDetails;
   if (exception !== undefined && exception !== null) {
+    if (options.requireOwnValue) throw new EvalError("固定 CDP 读取返回求值异常。");
     const details = exception as {
       text?: string;
       exception?: { description?: string; value?: unknown };
@@ -125,6 +154,22 @@ export async function evaluateExpression(
     );
   }
   const remote = result.result;
+  if (options.requireOwnValue) {
+    const data =
+      Object.hasOwn(result, "result") &&
+      remote !== null &&
+      typeof remote === "object" &&
+      !Array.isArray(remote)
+        ? Object.getOwnPropertyDescriptor(remote, "value")
+        : undefined;
+    if (!data || !("value" in data) || data.value === undefined)
+      throw new CdpError("CDP_FIXED_READ_INVALID", "固定 CDP 读取缺少明确的 by-value 结果。");
+    const type = Object.getOwnPropertyDescriptor(remote, "type");
+    return {
+      value: data.value,
+      type: type && "value" in type && typeof type.value === "string" ? type.value : undefined,
+    };
+  }
   if (remote === null || typeof remote !== "object") return { value: null };
   const shaped = remote as { value?: unknown; type?: string; description?: string };
   return {
@@ -141,7 +186,24 @@ export async function evaluateInContext(
   session: CdpSession,
   plan: EvalPlan,
   signal?: AbortSignal,
-): Promise<EvalOutcome> {
-  if (plan.context === "ui") await probeUiShell(session);
-  return await evaluateExpression(session, plan.expression, signal);
+): Promise<{ value: string; type: "string" }> {
+  // Freeze the admitted expression across the asynchronous page probe.
+  const expression = plan.expression;
+  const allowed = FIXED_UI_VALUES.get(expression);
+  if (plan.context !== "ui" || !allowed) {
+    // Local admission precedes the debugger check; a peer need not implement throwOnSideEffect.
+    throw new CdpError("TRANSPORT_WRITE_RESTRICTED", WRITE_RESTRICTION, { exitCode: 3 });
+  }
+  if (signal?.aborted) throw new CdpError("CANCELLED", "请求已取消。", { exitCode: 3 });
+  await probeUiShell(session, signal);
+  if (signal?.aborted) throw new CdpError("CANCELLED", "请求已取消。", { exitCode: 3 });
+  const result = await evaluateExpression(session, expression, signal, {
+    readOnly: true,
+    requireOwnValue: true,
+  });
+  if (result.type !== "string" || typeof result.value !== "string" || !allowed.has(result.value)) {
+    throw new CdpError("CDP_FIXED_READ_INVALID", "固定 UI 读取没有返回预期的状态值。");
+  }
+  // CDP descriptions and other peer metadata are not part of this fixed-value contract.
+  return { value: result.value, type: "string" };
 }

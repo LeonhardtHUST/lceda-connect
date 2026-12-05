@@ -2,7 +2,15 @@ import path from "node:path";
 import { z } from "zod";
 
 import { assetExists, assetsDir, listAssetFiles, readAssetText } from "../core/assets.ts";
+import { CapabilityMapError, loadCapabilityMap } from "../eda/capabilities.ts";
 import { packageVersion } from "../main.ts";
+import {
+  DISCOVERY_DESCRIPTION,
+  DISCOVERY_LIMIT_MAX,
+  DISCOVERY_QUERY_MAX,
+  DISCOVER_TOOL_NAME,
+  discoverTools,
+} from "./discoveryIndex.ts";
 import { ToolError, defineTool, type ToolDef } from "./types.ts";
 
 /** assets/skills 下的技能目录名（每个目录对应一个被合并进来的源仓库的知识包）。 */
@@ -117,4 +125,34 @@ export const infoTool = defineTool({
   }),
 });
 
-export const coreTools: ToolDef[] = [infoTool, skillDocsTool];
+export const discoverTool = defineTool({
+  name: DISCOVER_TOOL_NAME,
+  description: DISCOVERY_DESCRIPTION,
+  input: {
+    query: z.string().trim().min(1).max(DISCOVERY_QUERY_MAX),
+    limit: z.number().int().min(1).max(DISCOVERY_LIMIT_MAX).optional(),
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+  handler: (query, ctx) => {
+    const useBuiltinMetadata = ctx.registrySnapshot?.customRegistry !== true;
+    const options = {
+      sourceVersion: packageVersion(),
+      platform: process.platform,
+      useBuiltinMetadata,
+    };
+    const result = discoverTools(ctx.registrySnapshot, query, options);
+    if (result.matchedBy !== "none" || !ctx.registrySnapshot || !useBuiltinMetadata) return result;
+    // The legacy ledger is optional supplementary data, never a substitute for registration.
+    try {
+      return discoverTools(ctx.registrySnapshot, query, {
+        ...options,
+        legacyVerbs: loadCapabilityMap().verbs,
+      });
+    } catch (error) {
+      if (!(error instanceof CapabilityMapError)) throw error;
+      return result;
+    }
+  },
+});
+
+export const coreTools: ToolDef[] = [infoTool, skillDocsTool, discoverTool];

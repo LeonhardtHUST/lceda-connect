@@ -1,5 +1,9 @@
 import { readFileSync } from "node:fs";
 
+import { redact, redactDeep } from "../cdp/redact.ts";
+import { isFixedEditorRead, WRITE_RESTRICTION } from "../bridge/protocol.ts";
+import { boardStateView, routingDiagnosticView } from "./readView.ts";
+
 import {
   CliUsageError,
   boolValue,
@@ -53,7 +57,7 @@ const OPTIONS: readonly OptionSpec[] = [
     name: "window",
     type: "string",
     placeholder: "ID",
-    description: "bridge 目标窗口 id；缺省按文档类型自动挑或使用激活窗口",
+    description: "bridge 目标窗口 id；省略时要求唯一合格候选，不以活动窗口消歧",
   },
   {
     name: "timeout",
@@ -106,11 +110,11 @@ export function edaHelp(): string[] {
     paint.white("  动作:"),
     "    status    双通道环境自检（both / bridge-only / cdp-only / none）",
     "    doc       读当前文档类型与 uuid；停在原理图页会得到假的全 0，先看这里",
-    "    board     读 PCB 板面计数、网络表、DRC 叶子、丝印与指纹（非 PCB 拒绝）",
-    "    drc       跑 DRC，返回类别统计、D9 去重与双探针回读",
-    "    digest    计算四个指纹 + snapshot_key；可给 --baseline 判 pass/fail/unjudgeable",
-    "    route     自动布线（写操作；不带 --confirm 只打印计划）",
-    "    eval      逃生口：执行任意编辑器 JS（写操作；不带 --confirm 只打印计划）",
+    "    board     观察 PCB 计数、网络名称、元件和丝印，不执行 DRC",
+    "    drc       兼容入口；当前传输不派发 DRC",
+    "    digest    计算可用指纹；没有 DRC，不能给出整板比较结论",
+    "    route     仅预览自动布线影响；--confirm 不会派发",
+    "    eval      只接受内置固定读取；--confirm 不启用任意 JS",
     "    lookup    检索动词台账（capability-map），零命中返回空",
     "    help      这个帮助",
     "",
@@ -121,10 +125,8 @@ export function edaHelp(): string[] {
     "    lceda-connect eda status",
     "    lceda-connect eda doc --json",
     "    lceda-connect eda board --out .\\out",
-    "    lceda-connect eda drc --json",
     "    lceda-connect eda digest --baseline .\\baseline.json",
-    "    lceda-connect eda route --nets GND,VCC --confirm",
-    '    lceda-connect eda eval --code "return await eda.dmt_SelectControl.getCurrentDocumentInfo();" --confirm',
+    "    lceda-connect eda route --nets GND,VCC",
     "    lceda-connect eda lookup 自动布线",
     "",
     paint.gray("  写操作没有 --confirm 时只打印对象 / 影响 / 回滚，不改任何数据。"),
@@ -177,7 +179,7 @@ function printAttempts(
   io.out(paint.gray("  换路记录:"));
   for (const attempt of attempts) {
     const head = `${attempt.channel}(P${attempt.priority ?? "?"})`;
-    io.out(paint.gray(`    ${head} ${attempt.ok ? "成功" : (attempt.detail ?? "失败")}`));
+    io.out(paint.gray(`    ${head} ${attempt.ok ? "成功" : redact(attempt.detail ?? "失败")}`));
   }
 }
 
@@ -309,7 +311,7 @@ async function runDoc(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Promi
   if (boolValue(parsed, "json")) {
     printJson(io, {
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       doc_type: result.doc_type,
       doc_type_name: result.doc_type_name,
       uuid: result.uuid,
@@ -330,9 +332,9 @@ async function runBoard(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Pro
   if (boolValue(parsed, "json")) {
     printJson(io, {
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       raw_doc_type: result.raw_doc_type,
-      state: result.state,
+      state: boardStateView(result.state),
       evidence: result.evidence?.folder ?? null,
     });
   } else {
@@ -350,7 +352,7 @@ async function runDrcAction(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv):
   if (boolValue(parsed, "json")) {
     printJson(io, {
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       total: result.total,
       categories: result.categories,
       drc: result.drc,
@@ -377,7 +379,7 @@ async function runDigest(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Pr
   if (boolValue(parsed, "json")) {
     printJson(io, {
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       digest: result.digest,
       comparison: result.comparison,
       evidence: result.evidence?.folder ?? null,
@@ -410,7 +412,7 @@ async function runRoute(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Pro
     printJson(io, {
       ok: result.ok,
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       nets: result.nets,
       before: result.before,
       after: result.after,
@@ -450,19 +452,19 @@ async function runEval(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Prom
   }
   if (!code || code.trim() === "") throw new CliUsageError("eval 需要 --code 或 --file");
   if (!boolValue(parsed, "confirm")) {
+    const fixed = isFixedEditorRead(code);
     const preview = {
       verb: "eval_api",
-      code_preview: code.length > 500 ? `${code.slice(0, 500)}…` : code,
-      impact: "执行任意 JS，可能创建、修改或删除图元；代码由调用方负责。",
-      rollback: "代码副作用没有统一回滚；写前另存工程或用撤销历史。",
-      confirm_hint: "确认影响后加 --confirm 重新调用。",
+      code_preview: "<未显示源码>",
+      impact: fixed ? "仅执行内置固定读取；未派发。" : WRITE_RESTRICTION,
+      rollback: "未执行，无须回滚。",
+      confirm_hint: fixed ? "固定读取兼容入口需要 --confirm。" : "--confirm 不会启用该表达式。",
     };
     if (boolValue(parsed, "json")) printJson(io, preview);
     else {
-      io.out(`  动词: eval_api`);
-      io.out(`  代码: ${preview.code_preview}`);
+      io.out("  动词: eval_api");
       io.out(`  影响: ${preview.impact}`);
-      io.out(`  回滚: ${preview.rollback}`);
+      io.out(`  ${preview.confirm_hint}`);
       io.out(paint.gray("  本次未加 --confirm，只打印计划，没有执行任何代码。"));
     }
     return 0;
@@ -477,7 +479,7 @@ async function runEval(io: Io, parsed: ParsedArgs, env: NodeJS.ProcessEnv): Prom
   if (boolValue(parsed, "json")) {
     printJson(io, {
       channel: result.channel,
-      attempts: result.attempts,
+      attempts: redactDeep(result.attempts),
       value: result.value,
       evidence: result.evidence?.folder ?? null,
     });
@@ -525,19 +527,19 @@ function reportError(io: Io, error: unknown, json: boolean): number {
       printJson(io, {
         ok: false,
         error: error.code,
-        message: error.message,
+        message: redact(error.message),
         exit_code: error.exitCode,
-        details: error.details ?? null,
+        details: routingDiagnosticView(error.details ?? null),
       });
     } else {
-      io.err(paint.red(`  错误：${error.message}`));
+      io.err(paint.red(`  错误：${redact(error.message)}`));
       if (error.details !== undefined) {
-        io.err(paint.gray(`  详情：${JSON.stringify(error.details)}`));
+        io.err(paint.gray(`  详情：${JSON.stringify(routingDiagnosticView(error.details))}`));
       }
     }
     return error.exitCode;
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = redact(error instanceof Error ? error.message : String(error));
   if (json) {
     printJson(io, { ok: false, error: "EDA_ERROR", message, exit_code: 4 });
   } else {

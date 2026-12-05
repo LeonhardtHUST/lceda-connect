@@ -3,9 +3,9 @@ import { readAssetJson } from "../core/assets.ts";
 /**
  * capability-map 台账（源仓库 `references/capability-map.json`）。
  *
- * 台账是路由与知识检索的单一来源：`exec.ts` 按 `routes[].priority` 决定先走哪条
- * 通道，`lookup` 供人和 Agent 查某个动词的入口、失败信号与实测记录。查不到就返回
- * 空结果，不按相似度编造条目。
+ * 台账用于域内路由与知识检索：`exec.ts` 按 `routes[].priority` 决定先走哪条
+ * 通道，`lookup` 查询动词的入口、失败信号与实测记录。它不是 MCP 注册表，不能证明
+ * 工具存在、可调用或已获授权；MCP 发现以当前服务实例的注册快照为准。
  */
 
 export const CAPABILITY_MAP_ASSET = [

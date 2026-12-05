@@ -8,9 +8,11 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 
 import { listAssetFiles, readAssetText } from "../core/assets.ts";
 import { loadConfig } from "../core/config.ts";
+import { TRUSTED_POLICY_INSTRUCTIONS } from "../core/effectPolicy.ts";
 import { resolveMcpWritePath } from "../core/pathPolicy.ts";
 import { packageVersion } from "../core/version.ts";
-import { toolsetsForTools, toolsForEnv } from "./registry.ts";
+import { DISCOVERY_INSTRUCTIONS, DISCOVER_TOOL_NAME } from "./discoveryIndex.ts";
+import { describeToolRegistry, toolsetsForTools, toolsForEnv } from "./registry.ts";
 import { errorResult, listSavedResults, okResult, readSavedResult } from "./result.ts";
 import type { McpServerFactory, McpServerFactoryOptions } from "./transports/types.ts";
 import {
@@ -82,19 +84,26 @@ export async function invokeTool(
       outputSchema: tool.output !== undefined,
     });
   } catch (error) {
-    return errorResult(error, { env: ctx.env });
+    return errorResult(error, { env: ctx.env, outputSchema: tool.output !== undefined });
   }
 }
 
 export function createServer(options: CreateServerOptions = {}): McpServer {
   const env = options.env ?? process.env;
-  const tools = options.tools ?? toolsForEnv(env, options.toolsets ?? env.LCEDA_TOOLSETS);
+  const selection = options.toolsets ?? env.LCEDA_TOOLSETS;
+  const tools = options.tools ?? toolsForEnv(env, selection);
+  const registrySnapshot = describeToolRegistry(tools, env, selection, options.tools !== undefined);
   const cfg = loadConfig(env);
   const toolNames = tools.map((tool) => tool.name);
   const toolsets = toolsetsForTools(tools);
   const server = new McpServer(
     { name: SERVER_NAME, version: packageVersion() },
-    { capabilities: { tools: {}, resources: {} } },
+    {
+      capabilities: { tools: {}, resources: {} },
+      ...(!registrySnapshot.customRegistry && toolNames.includes(DISCOVER_TOOL_NAME)
+        ? { instructions: `${DISCOVERY_INSTRUCTIONS}\n${TRUSTED_POLICY_INSTRUCTIONS}` }
+        : {}),
+    },
   );
 
   let cachedRoots: string[] | undefined;
@@ -136,6 +145,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     resolveWritePath: async (input) => resolveMcpWritePath(input, await roots(), env),
     toolNames,
     toolsets,
+    registrySnapshot,
   });
 
   for (const tool of tools) {

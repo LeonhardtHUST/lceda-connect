@@ -72,6 +72,8 @@ export interface DiscoverOptions {
   records?: readonly DevToolsPortRecord[];
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Report redirects as incomplete endpoint evidence instead of a generic miss. Never follow them. */
+  rejectRedirect?: boolean;
   /** 允许连接的非回环地址（只放行当前环境推导出的宿主地址）。 */
   allowedHosts?: readonly string[];
 }
@@ -219,6 +221,7 @@ export async function fetchJson<T = unknown>(
   route: string,
   timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
   signal?: AbortSignal,
+  rejectRedirect = false,
 ): Promise<T | null> {
   if (port <= 0) return null;
   try {
@@ -227,11 +230,22 @@ export async function fetchJson<T = unknown>(
         ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         : AbortSignal.timeout(timeoutMs),
       headers: { accept: "application/json" },
+      redirect: "manual",
     });
+    if (
+      response.redirected ||
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      if (rejectRedirect)
+        throw new CdpError("CDP_REDIRECT_REFUSED", "CDP 探测未接受重定向；端点身份未核实。");
+      return null;
+    }
     if (!response.ok) return null;
     return (await response.json()) as T;
-  } catch {
+  } catch (error) {
     if (signal?.aborted) throw new CdpError("CANCELLED", "CDP 探测已取消");
+    if (error instanceof CdpError && error.code === "CDP_REDIRECT_REFUSED") throw error;
     return null;
   }
 }
@@ -338,6 +352,7 @@ export async function discover(
         "/json/version",
         options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
         options.signal,
+        options.rejectRedirect,
       );
       probes.set(candidate.port, payload);
     }

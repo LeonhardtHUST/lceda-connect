@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 
-import { afterAll, expect, test } from "vite-plus/test";
+import { afterAll, expect, test, vi } from "vite-plus/test";
 import WebSocket from "ws";
 import { runBridgeClientCommand } from "../src/bridge/cli.ts";
 import {
@@ -11,7 +12,9 @@ import {
   BridgeClientError,
   discover,
   execute,
+  executeWithReceipt,
   health,
+  operationStatus,
   requireConnected,
   requireEndpoint,
   selectWindow,
@@ -21,6 +24,7 @@ import { createMemoryIo } from "../src/core/io.ts";
 import {
   BRIDGE_MAX_BODY_BYTES,
   BRIDGE_MAX_CODE_BYTES,
+  BRIDGE_MAX_PENDING_REQUESTS,
   BRIDGE_SERVICE_ID,
   BRIDGE_RUNTIME_ENV,
   BRIDGE_TOKEN_FILE_PREFIX,
@@ -31,6 +35,7 @@ import {
   type BridgeHealthResponse,
 } from "../src/bridge/protocol.ts";
 import { startBridgeServer, type BridgeServerHandle } from "../src/bridge/server.ts";
+import { DOC_PROBE_JS, NET_NAMES_JS } from "../src/eda/payloads.ts";
 
 // 集成测试：真的起 HTTP + WS 服务，用 ws 包模拟编辑器端。
 // 端口用 0 让系统挑，避免和本机正在跑的 bridge 抢 49620-49629。
@@ -209,6 +214,252 @@ async function postJson<T>(url: string, payload: unknown): Promise<{ status: num
   return { status: response.status, body: (await response.json()) as T };
 }
 
+test("fixed reads release local wait slots without discarding correlated late results", async () => {
+  const server = await startServer();
+  const url = baseUrl(server);
+  let editor: FakeEditor | undefined;
+  try {
+    editor = await connectEditor(server.port, "read-capacity");
+    const endpoint = await waitFor(async () => {
+      const state = (await getJson<BridgeHealthResponse>(`${url}/health`)).body;
+      return state.edaConnected ? state : null;
+    });
+    const dispatch = (
+      operationId: string,
+      remainingMs: number,
+      document?: { documentUuid: string; documentType: number },
+    ) =>
+      postJson<BridgeExecuteResponse>(`${url}/execute`, {
+        code: DOC_PROBE_JS,
+        windowId: "read-capacity",
+        serverInstanceId: endpoint.serverInstanceId,
+        operationId,
+        remainingMs,
+        ...document,
+      });
+    expect(endpoint.serverInstanceId).toBeDefined();
+    const readStatus = (id: string) =>
+      operationStatus(
+        server.port,
+        { operationId: id, serverInstanceId: endpoint.serverInstanceId! },
+        {
+          token: tokenHeaders(url)[BRIDGE_TOKEN_HEADER],
+        },
+      );
+    for (let index = 0; index < BRIDGE_MAX_PENDING_REQUESTS; index += 8) {
+      const batch = await Promise.all(
+        Array.from({ length: 8 }, (_value, offset) => dispatch(`capacity-${index + offset}`, 100)),
+      );
+      for (const response of batch) {
+        expect(response.body.operation).toMatchObject({ execution: "unknown", retrySafe: false });
+      }
+    }
+    expect((await getJson<BridgeHealthResponse>(`${url}/health`)).body.pendingRequests).toBe(0);
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(
+      BRIDGE_MAX_PENDING_REQUESTS,
+    );
+
+    const before = await readStatus("capacity-0");
+    const original = before.operation;
+    expect(original).toMatchObject({ execution: "unknown", retrySafe: false });
+    expect(before.receiptAvailability).toBe("not_settled");
+    const replay = await dispatch("capacity-0", 100);
+    expect(replay.body).toMatchObject({
+      errorCode: "OPERATION_ALREADY_RECORDED",
+      dispatch: "not_started",
+    });
+
+    editor.onExecute = (message) => ({
+      type: "result",
+      id: message.id,
+      result: { type: 3, uuid: "fresh" },
+    });
+    const next = await dispatch("fresh-read", 1000);
+    expect(next.status).toBe(200);
+    expect(next.body.operation).toMatchObject({
+      operationId: "fresh-read",
+      execution: "completed",
+    });
+
+    editor.send({
+      type: "result",
+      id: "capacity-0",
+      result: { type: 3 },
+      error: "synthetic contradiction",
+    });
+    editor.send({ type: "result", id: "capacity-0", result: null });
+    const late = await waitFor(async () => {
+      const entry = await readStatus("capacity-0");
+      return entry.operation.execution === "completed" ? entry : null;
+    });
+    expect(late.operation.target).toEqual(original.target);
+    expect(late.receipt).toEqual({ result: null });
+    expect(late.receiptAvailability).toBe("stored");
+
+    const dispatched = editor.messages.filter(({ type }) => type === "execute").length;
+    const invalid = await dispatch("invalid-document", 1000, {
+      documentType: 3,
+      documentUuid: "bad\nref",
+    });
+    expect(invalid.body).toMatchObject({ dispatch: "not_started", errorCode: "TARGET_INVALID" });
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(dispatched);
+
+    editor.onExecute = null;
+    const guarded = dispatch("guarded-read", 1000, { documentType: 3, documentUuid: "fresh" });
+    const frame = await editor.waitMessage(({ id }) => id === "guarded-read");
+    const guard = String(frame.code).match(/const guard = "([\da-f-]+)"/u)?.[1];
+    expect(guard).toBeDefined();
+    editor.send({
+      type: "result",
+      id: "guarded-read",
+      result: { guard, changed: "invalid", result: 42 },
+    });
+    editor.send({
+      type: "result",
+      id: "guarded-read",
+      result: { guard, changed: true, result: 42 },
+    });
+    editor.send({
+      type: "result",
+      id: "guarded-read",
+      result: { guard, unavailable: true, result: 42 },
+    });
+    editor.send({
+      type: "result",
+      id: "guarded-read",
+      result: { guard, result: { type: 3, uuid: "fresh" } },
+    });
+    expect((await guarded).body).toMatchObject({
+      success: true,
+      result: { type: 3, uuid: "fresh" },
+    });
+
+    const expiredGuarded = dispatch("guarded-unavailable", 200, {
+      documentType: 3,
+      documentUuid: "fresh",
+    });
+    const delayed = await editor.waitMessage(({ id }) => id === "guarded-unavailable");
+    const delayedGuard = String(delayed.code).match(/const guard = "([\da-f-]+)"/u)?.[1];
+    expect(delayedGuard).toBeDefined();
+    const expired = (await expiredGuarded).body.operation;
+    expect(expired).toMatchObject({ execution: "unknown", errorCode: "WAIT_DEADLINE_EXCEEDED" });
+    editor.send({
+      type: "result",
+      id: "guarded-unavailable",
+      result: { guard: delayedGuard, unavailable: true },
+    });
+    const retained = await waitFor(async () => {
+      const state = await readStatus("guarded-unavailable");
+      return state.operation.recovery?.join(",") === "status" ? state : null;
+    });
+    expect(retained.operation).toEqual({ ...expired, recovery: ["status"] });
+    expect(retained.receiptAvailability).toBe("not_settled");
+    expect(retained).not.toHaveProperty("receipt");
+  } finally {
+    editor?.close();
+    await server.close();
+  }
+});
+
+test("document-bound reads distinguish failed identity checks from confirmed document changes", async () => {
+  const server = await startServer();
+  let editor: FakeEditor | undefined;
+  try {
+    editor = await connectEditor(server.port, "guard-fixture");
+    const endpoint = await waitFor(async () => {
+      const info = await health(server.port);
+      return info.edaConnected ? info : null;
+    });
+    const match = { documentType: 3, uuid: "pcb-fixture" };
+    const empty = null;
+    const malformed = { documentType: 3 };
+    const rejected = Symbol("synthetic getter rejection");
+    const cases = [
+      { docs: [undefined], execution: "unknown", code: "DOCUMENT_IDENTITY_UNVERIFIED", samples: 0 },
+      { docs: [empty], execution: "failed", code: "TARGET_CHANGED", samples: 0 },
+      {
+        docs: [match, malformed],
+        execution: "unknown",
+        code: "DOCUMENT_IDENTITY_UNVERIFIED",
+        samples: 1,
+      },
+      {
+        docs: [match, rejected],
+        execution: "unknown",
+        code: "DOCUMENT_IDENTITY_UNVERIFIED",
+        samples: 1,
+      },
+      {
+        docs: [match, { ...match, uuid: "other-fixture" }],
+        execution: "failed",
+        code: "TARGET_CHANGED",
+        samples: 1,
+      },
+      { docs: [match, match], execution: "completed", code: undefined, samples: 1 },
+    ] as const;
+    const net = "synthetic-guard-sample";
+    let index = 0;
+    for (const row of cases) {
+      const operationId = `guard-fixture-${index++}`;
+      const response = postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
+        code: NET_NAMES_JS,
+        windowId: "guard-fixture",
+        documentUuid: match.uuid,
+        documentType: match.documentType,
+        serverInstanceId: endpoint.serverInstanceId,
+        operationId,
+        remainingMs: 700,
+      });
+      const sent = await editor.waitMessage(
+        ({ type, id }) => type === "execute" && id === operationId,
+      );
+      let samples = 0;
+      let identityCalls = 0;
+      // Execute only the candidate server's exact fixed-read wrapper in a local VM with fake APIs.
+      const result = await runInNewContext(`(async () => { ${sent.code} })()`, {
+        eda: {
+          dmt_SelectControl: {
+            getCurrentDocumentInfo: async () => {
+              if (identityCalls >= row.docs.length) throw new Error("unexpected identity probe");
+              const doc = row.docs[identityCalls++];
+              if (doc === rejected) throw new Error("synthetic getter exception");
+              return doc;
+            },
+          },
+          pcb_Net: {
+            getAllNetsName: async () => {
+              samples++;
+              return [net];
+            },
+          },
+        },
+      });
+      editor.send({ type: "result", id: operationId, result });
+      const { body } = await response;
+      expect(identityCalls).toBe(row.docs.length);
+      expect(samples).toBe(row.samples);
+      expect(body.operation).toMatchObject({
+        operationId,
+        execution: row.execution,
+        retrySafe: false,
+        target: { transportTargetId: "guard-fixture", documentUuid: match.uuid },
+      });
+      expect(body.operation?.errorCode).toBe(row.code);
+      if (row.execution === "completed") {
+        expect(body.result).toEqual({ available: true, count: 1, netNames: [net] });
+      } else {
+        expect(body).not.toHaveProperty("result");
+        expect(JSON.stringify(body)).not.toContain(net);
+        expect(JSON.stringify(body)).not.toContain("synthetic getter exception");
+      }
+    }
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(cases.length);
+  } finally {
+    editor?.close();
+    await server.close();
+  }
+});
+
 test("GET /health 字段与顺序、CORS、OPTIONS 与 404", async () => {
   const server = await startServer();
   try {
@@ -222,6 +473,8 @@ test("GET /health 字段与顺序、CORS、OPTIONS 与 404", async () => {
       "edaWindowCount",
       "activeWindowId",
       "pendingRequests",
+      "serverInstanceId",
+      "documentWriteCapability",
       "timestamp",
     ]);
     expect(healthRes.body.service).toBe(BRIDGE_SERVICE_ID);
@@ -230,6 +483,8 @@ test("GET /health 字段与顺序、CORS、OPTIONS 与 404", async () => {
     expect(healthRes.body.edaWindowCount).toBe(0);
     expect(healthRes.body.activeWindowId).toBeNull();
     expect(healthRes.body.pendingRequests).toBe(0);
+    expect(healthRes.body.serverInstanceId).toMatch(/^[\da-f-]{36}$/u);
+    expect(healthRes.body.documentWriteCapability).toBe("restricted");
     expect(typeof healthRes.body.timestamp).toBe("number");
 
     const optionsRes = await fetch(`${baseUrl(server)}/health`, { method: "OPTIONS" });
@@ -257,12 +512,14 @@ test("编辑器注册窗口、/eda-windows、切换窗口与 /execute 往返", a
     const list = await windows(server.port);
     expect(list).toEqual({
       windows: [
-        { windowId: "win-a", connected: true, active: true },
-        { windowId: "win-b", connected: true, active: false },
+        { windowId: "win-a", connected: true, active: true, sessionEpoch: expect.any(String) },
+        { windowId: "win-b", connected: true, active: false, sessionEpoch: expect.any(String) },
       ],
       activeWindowId: "win-a",
       count: 2,
+      serverInstanceId: expect.any(String),
     });
+    expect(list.windows[0].sessionEpoch).not.toBe(list.windows[1].sessionEpoch);
 
     const missing = await postJson<{ error: string }>(`${baseUrl(server)}/eda-windows/select`, {
       windowId: "nope",
@@ -277,36 +534,47 @@ test("编辑器注册窗口、/eda-windows、切换窗口与 /execute 往返", a
     expect(selected.status).toBe(200);
     expect(selected.body).toEqual({ success: true, activeWindowId: "win-b" });
 
-    // 显式指定窗口：结果由 win-a 回，响应里的 windowId 也必须是 win-a
-    editorA.onExecute = (message) => ({
-      type: "result",
-      id: message.id,
-      result: { echo: message.code, window: message.windowId },
-      timestamp: Date.now(),
+    expect((await windows(server.port)).activeWindowId).toBe("win-b");
+    const read = (code: string, windowId?: string) =>
+      postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, { code, windowId });
+    const ambiguity = await read(DOC_PROBE_JS);
+    expect(ambiguity.status).toBe(409);
+    expect(ambiguity.body).toMatchObject({
+      errorCode: "TARGET_AMBIGUOUS",
+      dispatch: "not_started",
     });
-    const executed = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 42;",
-      windowId: "win-a",
+    const refused = await read("return 42;", "win-a");
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({
+      errorCode: "TRANSPORT_WRITE_RESTRICTED",
+      dispatch: "not_started",
     });
-    expect(executed.status).toBe(200);
-    expect(executed.body).toEqual({
-      success: true,
-      result: { echo: "return 42;", window: "win-a" },
-      windowId: "win-a",
-    });
-
-    // 不带 windowId：打到当前激活窗口 win-b
-    editorB.onExecute = (message) => ({
-      type: "result",
-      id: message.id,
-      result: "from-b",
-      timestamp: Date.now(),
-    });
-    const active = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 1;",
-    });
-    expect(active.body).toEqual({ success: true, result: "from-b", windowId: "win-b" });
-    expect(editorA.messages.filter((message) => message.type === "execute")).toHaveLength(1);
+    for (const [index, editor] of [editorA, editorB].entries()) {
+      const other = index === 0 ? editorB : editorA;
+      const window = list.windows[index];
+      const before = other.messages.filter(({ type }) => type === "execute").length;
+      const result = { type: 3, uuid: `doc-${index}` };
+      editor.onExecute = (message) => ({ type: "result", id: message.id, result });
+      const reply = await read(DOC_PROBE_JS, window.windowId);
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({
+        success: true,
+        result,
+        windowId: window.windowId,
+        operation: {
+          execution: "completed",
+          retrySafe: false,
+          receiptTrust: "legacy_socket",
+          target: {
+            serverInstanceId: list.serverInstanceId,
+            sessionEpoch: window.sessionEpoch,
+            transportTargetId: window.windowId,
+          },
+        },
+      });
+      expect(other.messages.filter(({ type }) => type === "execute")).toHaveLength(before);
+      expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(1);
+    }
   } finally {
     editorA.close();
     editorB.close();
@@ -318,11 +586,15 @@ test("未连接 / 缺 code / 非法 JSON 的状态码", async () => {
   const server = await startServer();
   try {
     const noWindow = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 1;",
+      code: DOC_PROBE_JS,
     });
     expect(noWindow.status).toBe(503);
-    expect(noWindow.body.success).toBe(false);
-    expect(noWindow.body.error).toContain("No EDA window connected");
+    expect(noWindow.body).toMatchObject({
+      success: false,
+      errorCode: "NOT_CONNECTED",
+      dispatch: "not_started",
+    });
+    expect(noWindow.body.operation).toBeUndefined();
 
     const missingCode = await postJson<{ error: string }>(`${baseUrl(server)}/execute`, {});
     expect(missingCode.status).toBe(400);
@@ -346,16 +618,17 @@ test("未连接 / 缺 code / 非法 JSON 的状态码", async () => {
 
     // 指定一个不存在的窗口也是「未连接」语义
     const ghost = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 1;",
+      code: DOC_PROBE_JS,
       windowId: "ghost",
     });
     expect(ghost.status).toBe(503);
+    expect(ghost.body).toMatchObject({ errorCode: "NOT_CONNECTED", dispatch: "not_started" });
   } finally {
     await server.close();
   }
 });
 
-test("编辑器不应答时 /execute 超时返回 500", async () => {
+test("固定读取等待超时返回未知且释放本地等待槽", async () => {
   const server = await startServer({ requestTimeoutMs: 120 });
   const editor = await connectEditor(server.port, "win-slow");
   editor.onExecute = () => null;
@@ -364,17 +637,33 @@ test("编辑器不应答时 /execute 超时返回 500", async () => {
       const state = await health(server.port);
       return state.edaConnected ? state : null;
     });
-    const started = Date.now();
-    const result = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 1;",
+    const started = performance.now();
+    const pending = postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
+      code: DOC_PROBE_JS,
+      operationId: "slow-read",
     });
-    expect(result.status).toBe(500);
-    expect(result.body.success).toBe(false);
-    expect(result.body.error).toContain("timed out after 120ms");
-    expect(Date.now() - started).toBeLessThan(2000);
+    const frame = await editor.waitMessage(({ type }) => type === "execute");
+    expect(frame).toMatchObject({ id: "slow-read", code: DOC_PROBE_JS });
+    const result = await pending;
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({
+      success: false,
+      errorCode: "WAIT_DEADLINE_EXCEEDED",
+      operation: { operationId: "slow-read", execution: "unknown", retrySafe: false },
+    });
 
+    expect(performance.now() - started).toBeLessThan(5000);
     const state = await health(server.port);
     expect(state.pendingRequests).toBe(0);
+    await expect(
+      operationStatus(server.port, {
+        operationId: "slow-read",
+        serverInstanceId: state.serverInstanceId!,
+      }),
+    ).resolves.toMatchObject({
+      receiptAvailability: "not_settled",
+      operation: { execution: "unknown" },
+    });
   } finally {
     editor.close();
     await server.close();
@@ -393,7 +682,8 @@ test("编辑器断线时拒绝该窗口的 pending 请求，并重选激活窗�
     });
 
     const pending = postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return 1;",
+      code: DOC_PROBE_JS,
+      operationId: "disconnect-read",
       windowId: "win-1",
     });
     // 等编辑器真的收到请求，再断线，确保走的是断线拒绝分支
@@ -405,9 +695,19 @@ test("编辑器断线时拒绝该窗口的 pending 请求，并重选激活窗�
 
     editorA.close();
     const result = await pending;
-    expect(result.status).toBe(500);
-    expect(result.body.success).toBe(false);
-    expect(result.body.error).toContain('EDA window "win-1" disconnected');
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({
+      success: false,
+      errorCode: "WINDOW_DISCONNECTED",
+      operation: {
+        operationId: "disconnect-read",
+        execution: "unknown",
+        retrySafe: false,
+        recovery: ["status"],
+        target: { transportTargetId: "win-1" },
+      },
+    });
+    expect(editorB.messages.filter(({ type }) => type === "execute")).toHaveLength(0);
 
     const state = await waitFor(async () => {
       const current = await health(server.port);
@@ -422,48 +722,82 @@ test("编辑器断线时拒绝该窗口的 pending 请求，并重选激活窗�
   }
 });
 
-test("同 windowId 重连时旧连接关闭不删除新映射或 pending", async () => {
-  const server = await startServer({ requestTimeoutMs: 1000 });
+test("同 windowId 重连不继承旧操作，旧连接关闭不删除新映射", async () => {
+  const logs: string[] = [];
+  const server = await startServer({ requestTimeoutMs: 1000, logger: (line) => logs.push(line) });
   const oldEditor = await connectEditor(server.port, "win-reconnect");
   let newEditor: FakeEditor | null = null;
   try {
     oldEditor.onExecute = () => null;
-    const pending = postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return old;",
-      windowId: "win-reconnect",
+    const original = await waitFor(async () => {
+      const list = await windows(server.port);
+      return list.windows[0]?.sessionEpoch ? list : null;
     });
-    const oldExecute = await oldEditor.waitMessage((message) => message.type === "execute");
+    const epoch = original.windows[0].sessionEpoch;
+    const pending = postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
+      code: DOC_PROBE_JS,
+      operationId: "original-read",
+      windowId: "win-reconnect",
+      sessionEpoch: epoch,
+    });
+    await oldEditor.waitMessage(({ id }) => id === "original-read");
 
     newEditor = await connectEditor(server.port, "win-reconnect");
     const replacement = newEditor;
     replacement.onExecute = (message) => ({
       type: "result",
       id: message.id,
-      result: { source: "new", code: message.code },
-      timestamp: Date.now(),
+      result: { type: 3, uuid: "new-document" },
     });
-    await waitFor(async () => {
-      const state = await health(server.port);
-      return state.edaWindowCount === 1 ? state : null;
+    const current = await waitFor(async () => {
+      const list = await windows(server.port);
+      return list.windows[0]?.sessionEpoch && list.windows[0]?.sessionEpoch !== epoch ? list : null;
     });
 
     oldEditor.close();
-    replacement.send({
-      type: "result",
-      id: oldExecute.id,
-      result: "old-pending-completed",
-      timestamp: Date.now(),
-    });
+    await waitFor(() =>
+      logs.some((line) => line.includes("EDA window disconnected: win-reconnect")) ? true : null,
+    );
     const pendingResult = await pending;
-    expect(pendingResult.status).toBe(200);
-    expect(pendingResult.body.result).toBe("old-pending-completed");
+    expect(pendingResult.status).toBe(409);
+    expect(pendingResult.body).toMatchObject({
+      errorCode: "TARGET_CHANGED",
+      operation: { execution: "unknown", retrySafe: false, target: { sessionEpoch: epoch } },
+    });
+    const stale = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
+      code: DOC_PROBE_JS,
+      windowId: "win-reconnect",
+      sessionEpoch: epoch,
+    });
+    expect(stale.body).toMatchObject({ errorCode: "TARGET_CHANGED", dispatch: "not_started" });
+    expect(replacement.messages.filter(({ type }) => type === "execute")).toHaveLength(0);
 
     const executed = await postJson<BridgeExecuteResponse>(`${baseUrl(server)}/execute`, {
-      code: "return new;",
+      code: DOC_PROBE_JS,
+      operationId: "replacement-read",
       windowId: "win-reconnect",
+      sessionEpoch: current.windows[0].sessionEpoch,
     });
     expect(executed.status).toBe(200);
-    expect(executed.body.result).toEqual({ source: "new", code: "return new;" });
+    expect(executed.body).toMatchObject({
+      result: { type: 3, uuid: "new-document" },
+      operation: {
+        operationId: "replacement-read",
+        target: { sessionEpoch: current.windows[0].sessionEpoch },
+      },
+    });
+    expect((await windows(server.port)).windows[0].sessionEpoch).toBe(
+      current.windows[0].sessionEpoch,
+    );
+    await expect(
+      operationStatus(server.port, {
+        operationId: "original-read",
+        serverInstanceId: original.serverInstanceId!,
+      }),
+    ).resolves.toMatchObject({
+      receiptAvailability: "not_settled",
+      operation: { execution: "unknown", retrySafe: false, target: { sessionEpoch: epoch } },
+    });
   } finally {
     oldEditor.close();
     newEditor?.close();
@@ -493,14 +827,8 @@ test("已有实例时 startBridgeServer 直接复用，不重复监听", async (
 test("client.ts 全流程：discover / health / windows / select / execute 与错误码", async () => {
   const server = await startServer();
   const editor = await connectEditor(server.port, "win-c");
-  editor.onExecute = (message) => {
-    const code = String(message.code);
-    if (code.includes("boom")) {
-      return { type: "error", id: message.id, error: "编辑器内部错误", timestamp: Date.now() };
-    }
-    if (code.includes("slow")) return null;
-    return { type: "result", id: message.id, result: `ok:${code}`, timestamp: Date.now() };
-  };
+  const fixtureDocument = { type: 3, uuid: "client-document" };
+  editor.onExecute = ({ id }) => ({ type: "result", id, result: fixtureDocument });
   try {
     const found = await discover({ portFirst: server.port, portLast: server.port });
     expect(found?.port).toBe(server.port);
@@ -510,40 +838,65 @@ test("client.ts 全流程：discover / health / windows / select / execute 与�
     const client = await BridgeClient.discover({ portFirst: server.port, portLast: server.port });
     expect(client?.port).toBe(server.port);
     expect((await client!.health()).service).toBe(BRIDGE_SERVICE_ID);
-    expect(await client!.execute("return 5;")).toBe("ok:return 5;");
+    expect(await client!.execute(DOC_PROBE_JS)).toEqual(fixtureDocument);
 
     const state = await requireConnected(server.port);
     expect(state.edaConnected).toBe(true);
 
     const list = await windows(server.port);
-    expect(list.windows[0]).toEqual({ windowId: "win-c", connected: true, active: true });
-
+    expect(list.windows[0]).toMatchObject({ windowId: "win-c", connected: true, active: true });
     await selectWindow(server.port, "win-c");
-
-    const result = await execute(server.port, "return 42;");
-    expect(result).toBe("ok:return 42;");
-
-    const error = await execute(server.port, "return boom;").catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(BridgeClientError);
-    expect((error as BridgeClientError).code).toBe("PROTOCOL");
-    expect((error as BridgeClientError).exitCode).toBe(4);
-
-    const timeout = await execute(server.port, "return slow;", { timeoutMs: 100 }).catch(
-      (caught: unknown) => caught,
-    );
-    expect((timeout as BridgeClientError).code).toBe("TIMEOUT");
-    expect((timeout as BridgeClientError).exitCode).toBe(5);
-
-    // 编辑器侧报 "not connected" 时按未连接处理
-    editor.onExecute = (message) => ({
-      type: "error",
-      id: message.id,
-      error: "window is not connected",
-      timestamp: Date.now(),
+    await expect(execute(server.port, DOC_PROBE_JS)).resolves.toEqual(fixtureDocument);
+    await expect(
+      executeWithReceipt(server.port, DOC_PROBE_JS, { operationId: "sdk-doc-read" }),
+    ).resolves.toMatchObject({
+      result: fixtureDocument,
+      operation: {
+        operationId: "sdk-doc-read",
+        execution: "completed",
+        receiptTrust: "legacy_socket",
+        retrySafe: false,
+        target: {
+          serverInstanceId: list.serverInstanceId,
+          transportTargetId: "win-c",
+          sessionEpoch: list.windows[0].sessionEpoch,
+        },
+      },
     });
-    const notConnected = await execute(server.port, "return 1;").catch((caught: unknown) => caught);
-    expect((notConnected as BridgeClientError).code).toBe("NOT_CONNECTED");
-    expect((notConnected as BridgeClientError).exitCode).toBe(3);
+    await expect(execute(server.port, "return 42;")).rejects.toMatchObject({
+      code: "TRANSPORT_WRITE_RESTRICTED",
+      exitCode: 4,
+    });
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(3);
+
+    // 助记文案不等于连接状态；此错误帧属于原目标的已派发读取。
+    editor.onExecute = ({ id }) => ({ type: "error", id, error: "window is not connected" });
+    await expect(
+      execute(server.port, DOC_PROBE_JS, { operationId: "sdk-doc-failure" }),
+    ).rejects.toMatchObject({
+      code: "PROTOCOL",
+      exitCode: 4,
+      details: { execution: "failed", errorCode: "EDITOR_READ_FAILED", retrySafe: false },
+    });
+
+    editor.onExecute = () => null;
+    const pending = execute(server.port, DOC_PROBE_JS, {
+      operationId: "sdk-doc-wait",
+      timeoutMs: 300,
+    }).catch((error: unknown) => error);
+    await editor.waitMessage(({ id }) => id === "sdk-doc-wait");
+    expect(await pending).toMatchObject({
+      code: "OPERATION_UNKNOWN",
+      exitCode: 5,
+      details: { operationId: "sdk-doc-wait", execution: "unknown", retrySafe: false },
+    });
+    expect(editor.messages.filter(({ id }) => id === "sdk-doc-wait")).toHaveLength(1);
+    editor.close();
+    await waitFor(async () => ((await windows(server.port)).count === 0 ? true : null));
+    await expect(execute(server.port, DOC_PROBE_JS)).rejects.toMatchObject({
+      code: "NOT_CONNECTED",
+      exitCode: 3,
+    });
   } finally {
     editor.close();
     await server.close();
@@ -560,15 +913,9 @@ test("client.ts 全流程：discover / health / windows / select / execute 与�
   expect((missing as BridgeClientError).exitCode).toBe(2);
 });
 
-test("agent 端 WS：ping/pong 与 execute 结果帧", async () => {
+test("agent 端 WS：ping/pong 保留，执行请求不会派发", async () => {
   const server = await startServer();
   const editor = await connectEditor(server.port, "win-ws");
-  editor.onExecute = (message) => ({
-    type: "result",
-    id: message.id,
-    result: "via-ws",
-    timestamp: Date.now(),
-  });
   const agent = new WebSocket(`ws://127.0.0.1:${server.port}/agent`, {
     headers: tokenHeaders(`${baseUrl(server)}/agent`),
   });
@@ -592,9 +939,13 @@ test("agent 端 WS：ping/pong 与 execute 结果帧", async () => {
     const pong = await waitFor(() => frames.find((frame) => frame.type === "pong") ?? null);
     expect(pong.id).toBe("p1");
 
-    agent.send(JSON.stringify({ type: "execute", id: "e1", code: "return 1;" }));
-    const result = await waitFor(() => frames.find((frame) => frame.type === "result") ?? null);
-    expect(result).toMatchObject({ id: "e1", result: "via-ws" });
+    agent.send(JSON.stringify({ type: "execute", id: "e1", code: DOC_PROBE_JS }));
+    const refused = await waitFor(() => frames.find((frame) => frame.type === "error") ?? null);
+    expect(refused).toMatchObject({
+      id: "e1",
+      error: expect.stringContaining("AGENT_WS_EXECUTION_RESTRICTED"),
+    });
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(0);
   } finally {
     agent.terminate();
     editor.close();
@@ -662,26 +1013,61 @@ test("agent HTTP 安全闸口：无 token 401、伪造 Host 421、跨源 Origin 
   }
 });
 
-test("execute pendingRequests 达到 64 后返回 503", async () => {
-  const server = await startServer({ requestTimeoutMs: 2_000 });
+test("固定读取等待槽耗尽时 HTTP 和 SDK 都确认未派发", async () => {
+  const server = await startServer({ requestTimeoutMs: 12_000 });
   const editor = await connectEditor(server.port, "win-pending");
   editor.onExecute = () => null;
   const url = `${baseUrl(server)}/execute`;
+  const pending: Promise<unknown>[] = [];
   try {
-    const pending = Array.from({ length: 64 }, () =>
-      postJson<BridgeExecuteResponse>(url, { code: "return 1;" }),
-    );
+    const list = await waitFor(async () => {
+      const snapshot = await windows(server.port);
+      return snapshot.windows[0]?.sessionEpoch ? snapshot : null;
+    });
+    for (let index = 0; index < BRIDGE_MAX_PENDING_REQUESTS; index += 1) {
+      pending.push(
+        postJson<BridgeExecuteResponse>(url, {
+          code: DOC_PROBE_JS,
+          operationId: `capacity-${index}`,
+        }).catch((error: unknown) => error),
+      );
+    }
     await waitFor(async () => {
       const healthState = await health(server.port);
-      return healthState.pendingRequests === 64 ? healthState : null;
+      return healthState.pendingRequests === BRIDGE_MAX_PENDING_REQUESTS ? healthState : null;
     });
-    const overflow = await postJson<BridgeExecuteResponse>(url, { code: "return overflow;" });
-    expect(overflow.status).toBe(503);
-    expect(overflow.body.error).toContain("BRIDGE_PENDING_LIMIT");
-    editor.close();
-    await Promise.all(pending);
+    const overflow = await postJson<BridgeExecuteResponse>(url, {
+      code: DOC_PROBE_JS,
+      operationId: "overflow-http",
+    });
+    expect(overflow.status).toBe(409);
+    expect(overflow.body).toMatchObject({
+      success: false,
+      dispatch: "not_started",
+      errorCode: "BRIDGE_PENDING_LIMIT",
+    });
+    expect(overflow.body).not.toHaveProperty("operation");
+    await expect(
+      executeWithReceipt(server.port, DOC_PROBE_JS, { operationId: "overflow-sdk" }),
+    ).rejects.toMatchObject({
+      code: "BRIDGE_PENDING_LIMIT",
+      exitCode: 4,
+      details: { operationId: "overflow-sdk", execution: "not_started", retrySafe: false },
+    });
+    for (const operationId of ["overflow-http", "overflow-sdk"]) {
+      await expect(
+        operationStatus(server.port, { operationId, serverInstanceId: list.serverInstanceId! }),
+      ).rejects.toMatchObject({ code: "OPERATION_NOT_FOUND" });
+    }
+    expect(BRIDGE_MAX_PENDING_REQUESTS).toBe(64);
+    const dispatched = editor.messages.filter(({ type }) => type === "execute").map(({ id }) => id);
+    expect(dispatched).toHaveLength(64);
+    expect(new Set(dispatched)).toEqual(
+      new Set(Array.from({ length: 64 }, (_, index) => `capacity-${index}`)),
+    );
   } finally {
     editor.close();
+    await Promise.all(pending);
     await server.close();
   }
 });
@@ -706,13 +1092,47 @@ test("/eda Origin 策略允许扩展来源并拒绝普通网页", async () => {
   }
 });
 
+test("Bridge CLI 窗口和切换输出隔离原始标签及附加字段", async () => {
+  const label = "https://example.test/?view=pcb&token=fixture-label-marker";
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname.endsWith("/select")) {
+      expect(JSON.parse(String(init?.body))).toEqual({ windowId: label });
+      return Response.json({
+        success: true,
+        activeWindowId: label,
+        unexpected: "fixture-extra-field",
+      });
+    }
+    return Response.json({
+      count: 1,
+      activeWindowId: label,
+      windows: [{ windowId: label, active: true, connected: true, sessionEpoch: "epoch" }],
+      unexpected: "fixture-extra-field",
+    });
+  });
+  try {
+    for (const args of [["windows"], ["select", "--window", label]]) {
+      const io = createMemoryIo();
+      expect(await runBridgeClientCommand([...args, "--port", "49620"], io, {})).toBe(0);
+      const text = io.lines.join("\n");
+      expect(text).not.toMatch(/fixture-label-marker|fixture-extra-field/);
+      expect(JSON.parse(text).activeWindowId).toBe(
+        "https://example.test/?view=pcb&token=<REDACTED>",
+      );
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 test("bridge 客户端 CLI：windows / select / exec 与参数校验", async () => {
   const server = await startServer();
   const editor = await connectEditor(server.port, "win-cli");
   editor.onExecute = (message) => ({
     type: "result",
     id: message.id,
-    result: `cli:${String(message.code)}`,
+    result: { type: 3, uuid: "cli-document" },
     timestamp: Date.now(),
   });
   const env = { ...process.env, LCEDA_BRIDGE_PORT: String(server.port) };
@@ -733,8 +1153,17 @@ test("bridge 客户端 CLI：windows / select / exec 与参数校验", async () 
     expect(JSON.parse(selectIo.lines.join("\n"))).toMatchObject({ activeWindowId: "win-cli" });
 
     const execIo = createMemoryIo();
-    expect(await runBridgeClientCommand(["exec", "--code", "return 7;"], execIo, env)).toBe(0);
-    expect(JSON.parse(execIo.lines.join("\n"))).toMatchObject({ result: "cli:return 7;" });
+    expect(await runBridgeClientCommand(["exec", "--code", DOC_PROBE_JS], execIo, env)).toBe(0);
+    expect(JSON.parse(execIo.lines.join("\n"))).toMatchObject({
+      result: { type: 3, uuid: "cli-document" },
+    });
+    const refusedIo = createMemoryIo();
+    expect(await runBridgeClientCommand(["exec", "--code", "return 7;"], refusedIo, env)).toBe(4);
+    expect(refusedIo.errors.join("\n")).toContain("未派发");
+    expect(editor.messages.filter(({ type }) => type === "execute")).toHaveLength(1);
+    const help = createMemoryIo();
+    await runBridgeClientCommand(["help"], help, env);
+    expect(help.lines.join("\n")).toContain("不以激活窗口消歧");
 
     // 缺 code/file 是用法错误（退出码 1），不会打到服务端
     const usageIo = createMemoryIo();
@@ -743,9 +1172,21 @@ test("bridge 客户端 CLI：windows / select / exec 与参数校验", async () 
 
     // 服务关掉后按 NO_BRIDGE 退出码 2
     await server.close();
-    const offlineIo = createMemoryIo();
-    expect(await runBridgeClientCommand(["windows"], offlineIo, env)).toBe(2);
-    expect(offlineIo.errors.join("\n")).toContain("没有发现运行中的 bridge");
+    // An in-process fetch pool can reuse a just-closed socket and see a protocol error
+    // instead of connection refusal; separately test the CLI's definite-refusal mapping.
+    const unavailable = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      new TypeError("fixture disconnected", {
+        cause: Object.assign(new Error("fixture refused"), { code: "ECONNREFUSED" }),
+      }),
+    );
+    try {
+      const offlineIo = createMemoryIo();
+      expect(await runBridgeClientCommand(["windows"], offlineIo, env)).toBe(2);
+      expect(offlineIo.errors.join("\n")).toContain("没有发现运行中的 bridge");
+      expect(unavailable).toHaveBeenCalledTimes(1);
+    } finally {
+      unavailable.mockRestore();
+    }
   } finally {
     editor.close();
     await server.close();

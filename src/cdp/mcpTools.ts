@@ -1,15 +1,15 @@
 import { z } from "zod";
 
+import { planPageSelectionRecovery } from "../mcp/resultPolicy.ts";
 import {
   ToolError,
   defineTool,
-  requireConfirm,
+  withToolErrorReferences,
   type ToolContext,
   type ToolDef,
 } from "../mcp/types.ts";
-import { Board, detectState, normalizeState } from "./board.ts";
+import { Board, detectState, normalizeState, readBoardSelectionEvidence } from "./board.ts";
 import {
-  attributionOf,
   discover,
   endpointUrl,
   parsePortRange,
@@ -19,14 +19,15 @@ import {
   type DiscoverResult,
 } from "./discover.ts";
 import { activeDocument, listDocuments, openDocument } from "./docs.ts";
-import { evaluateInContext, planEval } from "./eval.ts";
+import { documentListView, documentView, openedDocumentView } from "./documentView.ts";
+import { discoverView, isPublicTargetId, targetView } from "./endpointView.ts";
+import { evaluateInContext, prepareFixedUiEval } from "./eval.ts";
 import { sendCdpInput } from "./input.ts";
 import { cdpInputActionSchema } from "./inputSchema.ts";
 import { parsePageObservation } from "./pageObservation.ts";
-import { redact } from "./redact.ts";
+import { REDACTED, redact, redactDeep } from "./redact.ts";
 import { screenshotToFile } from "./screenshot.ts";
-import { classifyEval } from "./sideEffects.ts";
-import { listTargets } from "./targets.ts";
+import { listTargetSnapshot } from "./targets.ts";
 import { asCdpError } from "./errors.ts";
 
 /**
@@ -43,7 +44,8 @@ const HOST = "127.0.0.1";
 function fail(error: unknown): never {
   if (error instanceof ToolError) throw error;
   const cdpError = asCdpError(error);
-  throw new ToolError(cdpError.code, cdpError.message, cdpError.details);
+  const code = /^[A-Z][A-Z0-9_]{0,63}$/u.test(cdpError.code) ? cdpError.code : "CDP_ERROR";
+  throw new ToolError(code, redact(cdpError.message), redactDeep(cdpError.details));
 }
 
 function portArg(args: { port?: number }, ctx: ToolContext): number | undefined {
@@ -70,44 +72,44 @@ async function openBoard(
     docType?: string | readonly string[] | null;
   },
 ): Promise<Board> {
-  return await Board.open({
-    host: HOST,
-    port: options.port ?? ctx.cfg.cdp.port,
-    match: options.match,
-    index: options.index,
-    docType: options.docType ?? null,
-    env: ctx.env,
-    signal: ctx.signal,
-  });
-}
-
-function discoverView(item: DiscoverResult): Record<string, unknown> {
-  return {
-    port: item.port,
-    source: item.source,
-    profile: item.profile,
-    cdp: item.cdp,
-    uuidMatch: item.uuidMatch,
-    browser: redact(versionBrowser(item.version)) || null,
-    attribution: attributionOf(item),
-    version: versionView(item.version),
-  };
-}
-
-function versionView(version: unknown): Record<string, unknown> | null {
-  if (version === null || typeof version !== "object" || Array.isArray(version)) return null;
-  const record = version as Record<string, unknown>;
-  const output: Record<string, unknown> = {};
-  for (const field of [
-    "Browser",
-    "Protocol-Version",
-    "User-Agent",
-    "V8-Version",
-    "webSocketDebuggerUrl",
-  ]) {
-    if (typeof record[field] === "string") output[field] = redact(record[field]);
+  try {
+    return await Board.open({
+      host: HOST,
+      port: options.port ?? ctx.cfg.cdp.port,
+      match: options.match,
+      index: options.index,
+      docType: options.docType ?? null,
+      env: ctx.env,
+      signal: ctx.signal,
+    });
+  } catch (error) {
+    // Trust only Board's local preflight marker, never arbitrary CDP error details.
+    const evidence = readBoardSelectionEvidence(error);
+    if (!evidence) throw error;
+    const candidateIds = evidence.candidateIds.map((id) => (isPublicTargetId(id) ? id : null));
+    const recovery = planPageSelectionRecovery(
+      {
+        candidateIds,
+        candidatesComplete: evidence.candidatesComplete && candidateIds.every((id) => id !== null),
+      },
+      ctx.registrySnapshot,
+    );
+    const diagnostic = new ToolError(
+      "PAGE_SELECTION",
+      "未唯一选中编辑器窗口；未连接目标页面，也未派发操作。",
+      {
+        port: evidence.port,
+        recovery,
+      },
+    );
+    throw withToolErrorReferences(
+      diagnostic,
+      recovery.candidateTargets.map(({ id }, index) => ({
+        path: ["recovery", "candidateTargets", String(index), "id"],
+        value: id,
+      })),
+    );
   }
-  return output;
 }
 
 const PORT_FIELD = z
@@ -130,6 +132,7 @@ export const cdpDiscoverTool = defineTool({
     "`lceda-connect cdp start` 带调试端口启动（已运行的实例无法事后追加端口）。" +
     "判定标准是 /json/version 同时返回 Browser 与 Protocol-Version；" +
     "uuidMatch 表示 profile 端口文件里的 browser uuid 与当前实例是否一致，优先使用 uuid 匹配的端点。" +
+    "调试 WebSocket 地址作为敏感数据遮蔽；请用 endpoint 和工具本身定位，不直接连接调试地址。" +
     "没有任何可用端点时返回 CDP_NOT_FOUND 错误，details 里带各候选端口的诊断明细。",
   input: {
     port: PORT_FIELD,
@@ -180,7 +183,7 @@ export const cdpDiscoverTool = defineTool({
         host,
         endpoint: endpointUrl(host, best.port),
         browser: redact(versionBrowser(best.version)) || null,
-        webSocketDebuggerUrl: redact(versionWebSocketUrl(best.version)) || null,
+        webSocketDebuggerUrl: versionWebSocketUrl(best.version) ? REDACTED : null,
         livePorts: output.livePorts,
         results: output.results.map(discoverView),
       };
@@ -190,20 +193,12 @@ export const cdpDiscoverTool = defineTool({
   },
 });
 
-function targetView(target: Record<string, unknown>): Record<string, unknown> {
-  const output: Record<string, unknown> = {};
-  for (const field of ["id", "type", "title", "url", "webSocketDebuggerUrl"]) {
-    if (typeof target[field] === "string") output[field] = redact(target[field]);
-  }
-  return output;
-}
-
 export const cdpTargetsTool = defineTool({
   name: "cdp_targets",
   description:
     "列出本机立创EDA专业版的 CDP target（page / iframe / worker / service_worker），只读。" +
     "前置条件：客户端用 `lceda-connect cdp start` 启动。标题与 URL 已脱敏（账号字段替换为 <REDACTED>）。" +
-    "编辑器不是独立 target：PCB / 原理图是主页面里的 iframe，看结构请用 cdp_eval 的 ui 上下文配合 DOM 读取。",
+    "PCB / 原理图是主页面里的 iframe，不是独立窗口；文档列表与当前焦点请用 cdp_doc_list / cdp_doc_active。",
   input: { port: PORT_FIELD },
   annotations: { readOnlyHint: true, openWorldHint: false },
   handler: async (args, ctx) => {
@@ -216,16 +211,26 @@ export const cdpTargetsTool = defineTool({
         }),
         "端口自动发现失败",
       );
-      const targets = await listTargets(HOST, endpoint.port, undefined, ctx.signal);
+      const { targets, complete } = await listTargetSnapshot(
+        HOST,
+        endpoint.port,
+        undefined,
+        ctx.signal,
+      );
+      if (!complete) {
+        throw new ToolError(
+          "CDP_TARGET_LIST_INCOMPLETE",
+          "CDP 未返回完整的目标列表；这不等于没有窗口。",
+          {
+            port: endpoint.port,
+          },
+        );
+      }
       return {
         port: endpoint.port,
         endpoint: endpointUrl(HOST, endpoint.port),
-        browser: versionBrowser(endpoint.version) || null,
-        targets: targets.map((target) => {
-          const view = targetView(target);
-          if (typeof view.title === "string") view.title = redact(view.title);
-          return view;
-        }),
+        browser: redact(versionBrowser(endpoint.version)) || null,
+        targets: targets.map(targetView),
       };
     } catch (error) {
       fail(error);
@@ -235,43 +240,25 @@ export const cdpTargetsTool = defineTool({
 
 export const cdpEvalTool = defineTool({
   name: "cdp_eval",
+  executionAvailability: "restricted",
   description:
-    "在立创EDA专业版的页面里执行 JavaScript 并返回结果（默认拒绝有副作用的表达式）。" +
-    "前置条件：客户端用 `lceda-connect cdp start` 启动。" +
-    "context=api（默认）：表达式作为 async 函数体执行，已注入 A = globalThis._EXTAPI_ROOT_，" +
-    "读编辑器 API 时写 `return await A.pcb_Net.getAllNets()`；选页按 PCB 文档类型过滤。" +
-    "context=ui：表达式原样求值，不注入 A、不按文档类型过滤，适合读顶层 UI DOM" +
-    "（弹窗、右键菜单、工具栏）；执行前会先做顶层 UI 判据，命中 iframe/空白页直接报错。" +
-    "无法证明只读时必须显式 confirm: true；allowSideEffects: true 是已弃用兼容别名。" +
-    "选页命中数不等于 1 时报错，不会静默取第一个。",
+    "受限 CDP 读取。当前只执行顶层 UI 的 document.readyState 或 document.visibilityState。" +
+    "未指定 index 时要求唯一编辑器窗口；指定时按序号选页。其他表达式、通用 API 和换路不开放。" +
+    "confirm 不能绕过限制。" +
+    "编辑器状态与设计数据优先使用专用只读工具。",
   input: {
-    expression: z.string().min(1).describe("要执行的 JavaScript 表达式或函数体"),
-    context: z.enum(["api", "ui"]).optional().describe("求值上下文：api（默认）或 ui"),
+    expression: z.string().min(1).describe("固定顶层 UI 只读属性"),
+    context: z.enum(["api", "ui"]).optional().describe("固定读取必须指定 ui；api 不支持"),
     match: MATCH_FIELD,
-    index: z.number().int().min(0).optional().describe("显式 page 序号；给了就不做唯一性断言"),
-    allowSideEffects: z.boolean().optional().describe("已弃用：confirm 的兼容别名"),
-    confirm: z.boolean().optional().describe("确认可能有副作用的表达式并允许执行"),
+    index: z.number().int().min(0).optional().describe("显式 page 序号"),
+    allowSideEffects: z.boolean().optional().describe("已弃用；不会放开其它表达式"),
+    confirm: z.boolean().optional().describe("旧版兼容字段，不会放开其它表达式"),
     port: PORT_FIELD,
   },
-  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   handler: async (args, ctx) => {
     try {
-      const context = args.context ?? "api";
-      const classification = classifyEval(args.expression);
-      const confirmed = args.confirm ?? args.allowSideEffects;
-      if (!classification.readonly) {
-        requireConfirm(confirmed, {
-          expression_preview:
-            args.expression.length > 500 ? `${args.expression.slice(0, 500)}…` : args.expression,
-          reasons: classification.reasons,
-          hint: "确认影响并以 confirm: true 重新调用；allowSideEffects 是已弃用兼容别名。",
-        });
-      }
-      const plan = planEval(
-        context === "ui"
-          ? { context, expression: args.expression }
-          : { context, apiBody: args.expression },
-      );
+      const plan = prepareFixedUiEval({ context: args.context, expression: args.expression });
       const board = await openBoard(ctx, {
         port: args.port,
         match: args.match,
@@ -281,11 +268,11 @@ export const cdpEvalTool = defineTool({
       try {
         const outcome = await evaluateInContext(board.session, plan, ctx.signal);
         return {
-          context,
-          page: board.title,
+          context: plan.context,
+          page: redact(board.title),
           port: board.port,
           value: outcome.value,
-          type: outcome.type ?? null,
+          type: outcome.type,
         };
       } finally {
         board.close();
@@ -333,7 +320,7 @@ export const cdpScreenshotTool = defineTool({
           fit: args.fit,
           hideLayers: args.hideLayers,
         });
-        return { ...result, page: board.title, port: board.port };
+        return { ...result, page: redact(board.title), port: board.port };
       } finally {
         board.close();
       }
@@ -355,7 +342,11 @@ export const cdpDocListTool = defineTool({
       const board = await openBoard(ctx, { port: args.port, match: args.match });
       try {
         const listed = await listDocuments(board);
-        return { page: board.title, port: board.port, ...listed };
+        return {
+          page: redact(board.title),
+          port: board.port,
+          ...documentListView(listed),
+        };
       } finally {
         board.close();
       }
@@ -378,7 +369,7 @@ export const cdpDocActiveTool = defineTool({
       const board = await openBoard(ctx, { port: args.port, match: args.match });
       try {
         const active = await activeDocument(board);
-        return { page: board.title, port: board.port, active };
+        return { page: redact(board.title), port: board.port, active: documentView(active) };
       } finally {
         board.close();
       }
@@ -393,7 +384,7 @@ export const cdpDocOpenTool = defineTool({
   description:
     "按名字或 uuid 打开工程内文档并切换焦点（不改设计数据）。前置条件：客户端用 " +
     "`lceda-connect cdp start` 启动，且已打开一个工程。name 与 uuid 必须且只能给一个；" +
-    "同名多义会报错并列出候选。openDocument 只建标签页，activateDocument 才换焦点，" +
+    "名称多义会报错并给出候选数量；用 cdp_doc_list 查看文档。openDocument 只建标签页，activateDocument 才换焦点，" +
     "因此默认会激活并回读 active_after 校验：焦点没落到目标文档就报 DOC_FOCUS_MISMATCH。" +
     "waitForDocumentReady 在 V4.1.78 恒为 false（alpha 接口），ready.note 会说明，不要把 ready:false 当失败。",
   input: {
@@ -434,7 +425,11 @@ export const cdpDocOpenTool = defineTool({
           wait: args.wait,
           timeoutMs: args.timeoutMs,
         });
-        return { page: board.title, port: board.port, ...opened };
+        return {
+          page: redact(board.title),
+          port: board.port,
+          ...openedDocumentView(opened),
+        };
       } finally {
         board.close();
       }
@@ -470,9 +465,9 @@ export const cdpUiStateTool = defineTool({
         const state = normalizeState(raw);
         const pageObservation = parsePageObservation(raw.pageObservation);
         return {
-          page: board.title,
+          page: redact(board.title),
           port: board.port,
-          state,
+          state: redactDeep(state),
           ...(pageObservation ? { pageObservation } : {}),
         };
       } finally {
@@ -516,7 +511,7 @@ function parseScan(value: string | undefined): readonly [number, number] | undef
   if (!value) return undefined;
   const range = parsePortRange(value);
   if (!range) {
-    throw new ToolError("INVALID_SCAN", `端口区间格式应为 LOW-HIGH，收到 ${JSON.stringify(value)}`);
+    throw new ToolError("INVALID_SCAN", "端口区间格式应为 LOW-HIGH。");
   }
   return range;
 }

@@ -1,5 +1,12 @@
 import { readFileSync } from "node:fs";
 
+import { redact } from "../cdp/redact.ts";
+import {
+  FixedReadViewError,
+  boardStateView,
+  documentProbeView,
+  fixedReadValueView,
+} from "./readView.ts";
 import type { CapabilityRoute } from "./capabilities.ts";
 import {
   aggregateDrc,
@@ -25,7 +32,8 @@ import {
   type RoutedOutcome,
 } from "./exec.ts";
 import {
-  BOARD_READ_JS_V2,
+  BOARD_OBSERVE_JS,
+  BOARD_OBSERVE_READER_ID,
   DOC_PROBE_JS,
   DOC_TYPE_PCB,
   DRC_JS,
@@ -78,7 +86,7 @@ function parseResultRecord(outcome: RoutedOutcome, verb: string): Record<string,
     } catch {
       throw new EdaVerbError("BAD_RESPONSE", `${verb}：编辑器返回的不是 JSON 对象`, {
         exitCode: EXIT_PROTOCOL,
-        details: { attempts: outcome.attempts, raw: String(outcome.result).slice(0, 300) },
+        details: { attempts: outcome.attempts, receivedType: "string" },
       });
     }
   }
@@ -88,7 +96,7 @@ function parseResultRecord(outcome: RoutedOutcome, verb: string): Record<string,
       exitCode: EXIT_PROTOCOL,
       details: {
         attempts: outcome.attempts,
-        raw: value === null ? null : (JSON.stringify(value) ?? "null").slice(0, 300),
+        receivedType: value === null ? "null" : Array.isArray(value) ? "array" : typeof value,
       },
     });
   }
@@ -152,10 +160,28 @@ function writeVerbEvidence(
       attempts: input.attempts,
       command: options.command,
       error: input.error,
-      fingerprint: { reader_id: READER_ID, channel: input.channel },
+      fingerprint: {
+        reader_id:
+          verb === "read_board_state" || verb === "board_digest"
+            ? BOARD_OBSERVE_READER_ID
+            : READER_ID,
+        channel: input.channel,
+      },
     },
     { outDir: options.outDir },
   );
+}
+
+function requirePublicReadView<T>(project: () => T): T {
+  try {
+    return project();
+  } catch (error) {
+    if (!(error instanceof FixedReadViewError)) throw error;
+    throw new EdaVerbError(error.code, error.message, {
+      exitCode: EXIT_PROTOCOL,
+      details: { read: error.read, reasonCode: error.viewReason, retrySafe: false },
+    });
+  }
 }
 
 // ─── doc_info ─────────────────────────────────────────────────────────
@@ -175,17 +201,10 @@ export async function docInfo(ctx: ExecContext = {}): Promise<DocInfoOutcome> {
     { ...ctx, routes: ctx.routes ?? SYNTHETIC_ROUTES },
   );
   const value = requireOutcome(outcome, "doc_info");
-  // 没有打开任何文档时探针返回 null：这是合法读数，不当作协议错误。
-  let record = asRecord(value);
-  if (record === null && typeof value === "string") {
-    try {
-      record = asRecord(JSON.parse(value) as unknown);
-    } catch {
-      record = null;
-    }
-  }
-  const docType = typeof record?.type === "number" ? record.type : null;
-  const uuid = typeof record?.uuid === "string" && record.uuid !== "" ? record.uuid : null;
+  // Only a correlated literal null is an empty observation; malformed data isn't a document state.
+  const record = requirePublicReadView(() => documentProbeView(value));
+  const docType = record?.type ?? null;
+  const uuid = record?.uuid ?? null;
   return {
     ok: true,
     channel: outcome.channel,
@@ -208,7 +227,7 @@ async function readRawBoard(ctx: ExecContext, options: VerbOptions): Promise<Raw
   const outcome = await runRouted(
     "read_board_state",
     {
-      code: BOARD_READ_JS_V2,
+      code: BOARD_OBSERVE_JS,
       docTypes: [DOC_TYPE_PCB],
       timeoutMs: options.timeoutMs ?? 240_000,
     },
@@ -235,7 +254,30 @@ async function readRawBoard(ctx: ExecContext, options: VerbOptions): Promise<Raw
       },
     );
   }
-  return { outcome, raw: record };
+  if (record.reader_id !== BOARD_OBSERVE_READER_ID) {
+    throw new EdaVerbError("BAD_RESPONSE", "板面观察返回了不匹配的读数器版本", {
+      exitCode: EXIT_PROTOCOL,
+    });
+  }
+  return {
+    outcome,
+    raw: {
+      ...record,
+      // These are labels for the fixed probe's compared fields, not open-ended peer diagnostics.
+      settled_mismatch_keys: Array.isArray(record.settled_mismatch_keys)
+        ? record.settled_mismatch_keys.filter(
+            (key) =>
+              key === "lines" ||
+              key === "vias" ||
+              key === "comps" ||
+              key === "pours" ||
+              key === "nets",
+          )
+        : null,
+      drc_leaves: null,
+      eda_groups: null,
+    },
+  };
 }
 
 export interface ReadBoardOutcome extends VerbMeta {
@@ -250,8 +292,8 @@ export async function readBoardState(
   options: VerbOptions = {},
 ): Promise<ReadBoardOutcome> {
   const { outcome, raw } = await readRawBoard(ctx, options);
-  const state = normalizeBoardState(raw);
-  const result = { raw_doc_type: state.doc_type, state };
+  const state = normalizeBoardState(raw, { readerId: BOARD_OBSERVE_READER_ID });
+  const result = { raw_doc_type: state.doc_type, state: boardStateView(state) };
   const evidence = writeVerbEvidence(
     "read_board_state",
     { ok: true, channel: outcome.channel, attempts: outcome.attempts, result },
@@ -314,6 +356,33 @@ function normalizeCategories(value: unknown): DrcCategory[] {
   return out;
 }
 
+/** Analyze already-observed DRC data without connecting to an editor. Trust is not a pass verdict. */
+export function summarizeDrcReadback(leaves: unknown[], reportedCategories: unknown) {
+  const categories = normalizeCategories(reportedCategories);
+  const edaCounts = categories.map((item) => item.count);
+  const dedupe = dedupeDrcLeaves(leaves, { edaCounts });
+  const aggregate = aggregateDrc(dedupe.leaves);
+  const readback: DrcReadback = {
+    raw_leaf_count: dedupe.drc_raw_leaf_count,
+    leaf_count: dedupe.drc_leaf_count,
+    dup_removed: dedupe.drc_dup_removed,
+    count_mismatch: dedupe.drc_count_mismatch,
+    leaf_hash: dedupe.drc_leaf_hash,
+    probe_complete: dedupe.probes.probe_complete,
+    tol: dedupe.tol,
+  };
+  return {
+    total: leaves.length,
+    categories,
+    drc: aggregate.drc,
+    drc_cat: aggregate.drc_cat,
+    drc_sub: aggregate.drc_sub,
+    cats: aggregate.cats,
+    readback,
+    data_trustworthy: readback.probe_complete && readback.count_mismatch !== true,
+  };
+}
+
 /** 跑 DRC：类别统计来自载荷，去重与指纹来自 boardState（D10 口径）。 */
 export async function runDrc(
   ctx: ExecContext = {},
@@ -329,7 +398,7 @@ export async function runDrc(
     "run_drc",
   );
   if (typeof record.error === "string" && record.error !== "") {
-    throw new EdaVerbError("DRC_FAILED", `DRC 执行失败：${record.error}`, {
+    throw new EdaVerbError("DRC_FAILED", `DRC 执行失败：${redact(record.error)}`, {
       exitCode: EXIT_PROTOCOL,
       details: { channel: outcome.channel, attempts: outcome.attempts },
     });
@@ -340,30 +409,7 @@ export async function runDrc(
       details: { channel: outcome.channel, attempts: outcome.attempts },
     });
   }
-  const categories = normalizeCategories(record.categories);
-  const leaves = record.leaves;
-  const edaCounts = categories.map((item) => item.count);
-  const dedupe = dedupeDrcLeaves(leaves, { edaCounts });
-  const aggregate = aggregateDrc(dedupe.leaves);
-  const readback: DrcReadback = {
-    raw_leaf_count: dedupe.drc_raw_leaf_count,
-    leaf_count: dedupe.drc_leaf_count,
-    dup_removed: dedupe.drc_dup_removed,
-    count_mismatch: dedupe.drc_count_mismatch,
-    leaf_hash: dedupe.drc_leaf_hash,
-    probe_complete: dedupe.probes.probe_complete,
-    tol: dedupe.tol,
-  };
-  const dataTrustworthy = readback.probe_complete && readback.count_mismatch !== true;
-  const result = {
-    total: leaves.length,
-    categories,
-    drc: aggregate.drc,
-    drc_cat: aggregate.drc_cat,
-    drc_sub: aggregate.drc_sub,
-    cats: aggregate.cats,
-    readback,
-  };
+  const { data_trustworthy, ...result } = summarizeDrcReadback(record.leaves, record.categories);
   const evidence = writeVerbEvidence(
     "run_drc",
     { ok: true, channel: outcome.channel, attempts: outcome.attempts, result },
@@ -374,14 +420,12 @@ export async function runDrc(
     channel: outcome.channel,
     attempts: outcome.attempts,
     degrade: outcome.degrade,
-    total: leaves.length,
-    categories,
-    drc: aggregate.drc ?? 0,
-    drc_cat: aggregate.drc_cat ?? {},
-    drc_sub: aggregate.drc_sub ?? {},
-    cats: aggregate.cats ?? [],
-    readback,
-    data_trustworthy: dataTrustworthy,
+    ...result,
+    drc: result.drc ?? 0,
+    drc_cat: result.drc_cat ?? {},
+    drc_sub: result.drc_sub ?? {},
+    cats: result.cats ?? [],
+    data_trustworthy,
     evidence,
   };
 }
@@ -412,7 +456,13 @@ function compareToBaseline(
       );
     }
   };
-  const content = text.startsWith("{") ? text : fromFile();
+  // The tool also accepts a literal 16-hex snapshot key. Use a path prefix to address
+  // a file whose basename itself is indistinguishable from a snapshot key.
+  const content = /^[a-f0-9]{16}$/u.test(text)
+    ? JSON.stringify({ snapshot_key: text })
+    : text.startsWith("{")
+      ? text
+      : fromFile();
   let parsed: unknown;
   try {
     parsed = JSON.parse(content) as unknown;
@@ -428,9 +478,19 @@ function compareToBaseline(
     });
   }
   if ("drc_leaves" in record) {
-    return compareBoardDigest(raw, record);
+    const comparison = compareBoardDigest(record, raw, { readerId: BOARD_OBSERVE_READER_ID });
+    return {
+      ...comparison,
+      reader_ids: comparison.reader_ids.map((id) => redact(id)),
+      reasons: comparison.reasons.map((reason) => redact(reason)),
+    };
   }
-  const expected = typeof record.snapshot_key === "string" ? record.snapshot_key : null;
+  const expected =
+    typeof record.snapshot_key === "string" &&
+    /^[a-f0-9]{16}$/u.test(record.snapshot_key) &&
+    record.snapshot_key.length === 16
+      ? record.snapshot_key
+      : null;
   if (expected === null) {
     throw new EdaVerbError(
       "BASELINE_NOT_SNAPSHOT",
@@ -466,7 +526,7 @@ export async function boardDigestState(
   options: VerbOptions & { baseline?: string } = {},
 ): Promise<BoardDigestOutcome> {
   const { outcome, raw } = await readRawBoard(ctx, options);
-  const state = normalizeBoardState(raw);
+  const state = normalizeBoardState(raw, { readerId: BOARD_OBSERVE_READER_ID });
   const digest = boardDigest(state);
   const comparison = options.baseline ? compareToBaseline(raw, digest, options.baseline) : null;
   const result = { digest, comparison, snapshot_key: digest.snapshot_key };
@@ -528,7 +588,33 @@ export function routeNetsPreview(nets: readonly string[]): Record<string, unknow
     rollback:
       "自动布线没有整体撤销 API；写前请另存工程，或确认编辑器撤销历史足够回退。" +
       "本工具会把布线前后线数写进回读结果。",
-    confirm_hint: "确认影响后加 --confirm（CLI）或 confirm: true（MCP）重新调用。",
+    confirm_hint: "当前仅预演；--confirm 或 confirm: true 不会启用执行。",
+  };
+}
+
+/** Summarize observed line counts only; a count increase cannot establish routed connectivity. */
+export function summarizeRouteLineReadback(rawBefore: unknown, rawAfter: unknown) {
+  const before = typeof rawBefore === "number" ? rawBefore : null;
+  const after = typeof rawAfter === "number" ? rawAfter : null;
+  const delta = before !== null && after !== null ? after - before : null;
+  const readbackOk = before !== null && after !== null && before >= 0 && after >= 0;
+  const changed = delta !== null && delta > 0;
+  let warning: string | undefined;
+  if (!readbackOk) {
+    warning = "线数回读失败（before/after 为 -1）：本次无法判定布线成败，请不要当成成功。";
+  } else if (!changed) {
+    warning =
+      "布线后线数没有增加：网络可能已布通，或当前文档不是 PCB / 处于历史预览态，写入被静默忽略。";
+  }
+  return {
+    ok: readbackOk && changed,
+    before,
+    after,
+    delta,
+    lines_added: changed ? delta : 0,
+    readback_ok: readbackOk,
+    changed,
+    warning,
   };
 }
 
@@ -558,27 +644,11 @@ export async function routeNets(
     { ...outcome, ok: true, result: requireOutcome(outcome, "route_net") },
     "route_net",
   );
-  const before = typeof record.before === "number" ? record.before : null;
-  const after = typeof record.after === "number" ? record.after : null;
-  const delta = before !== null && after !== null ? after - before : null;
-  const readbackOk = before !== null && after !== null && before >= 0 && after >= 0;
-  const changed = delta !== null && delta > 0;
-  let warning: string | undefined;
-  if (!readbackOk) {
-    warning = "线数回读失败（before/after 为 -1）：本次无法判定布线成败，请不要当成成功。";
-  } else if (!changed) {
-    warning =
-      "布线后线数没有增加：网络可能已布通，或当前文档不是 PCB / 处于历史预览态，写入被静默忽略。";
-  }
-  const ok = readbackOk && changed;
+  const readback = summarizeRouteLineReadback(record.before, record.after);
+  const { ok, warning, ...lineCounts } = readback;
   const result = {
     nets,
-    before,
-    after,
-    delta,
-    lines_added: changed ? delta : 0,
-    readback_ok: readbackOk,
-    changed,
+    ...lineCounts,
     auto_route: record.result ?? null,
     warning: warning ?? null,
   };
@@ -593,12 +663,7 @@ export async function routeNets(
     attempts: outcome.attempts,
     degrade: outcome.degrade,
     nets,
-    before,
-    after,
-    delta,
-    lines_added: changed ? delta : 0,
-    readback_ok: readbackOk,
-    changed,
+    ...lineCounts,
     auto_route: record.result ?? null,
     warning,
     evidence,
@@ -618,7 +683,7 @@ export interface EvalApiOutcome extends VerbMeta {
   value: unknown;
 }
 
-/** 逃生口：执行任意编辑器代码。属于写操作，必须 confirm。 */
+/** 兼容入口：仅固定读取，确认参数不放开任意执行。 */
 export async function evalApi(
   ctx: ExecContext = {},
   options: EvalApiOptions = { code: "" },
@@ -630,14 +695,14 @@ export async function evalApi(
   if (!options.confirm) {
     throw new EdaVerbError(
       "CONFIRM_REQUIRED",
-      "这是逃生口：代码可以修改设计数据，确认后以 confirm=true 调用。",
+      "此兼容入口只接受内置固定读取；confirm 不会放开任意代码执行。",
       {
         exitCode: EXIT_PRECHECK,
         details: {
           verb: "eval_api",
-          code_preview: code.length > 500 ? `${code.slice(0, 500)}…` : code,
-          impact: "执行任意 JS，可能创建、修改或删除图元；代码由调用方负责。",
-          rollback: "代码自己产生的副作用没有统一回滚；写前另存工程或用撤销历史。",
+          code_preview: "<未显示源码>",
+          impact: "仅限内置固定读取；尚未派发。",
+          rollback: "未执行，无须回滚。",
         },
       },
     );
@@ -647,7 +712,9 @@ export async function evalApi(
     { code, docTypes: options.docTypes ?? [DOC_TYPE_PCB], timeoutMs: options.timeoutMs ?? 120_000 },
     { ...ctx, routes: ctx.routes ?? SYNTHETIC_ROUTES },
   );
-  const value = requireOutcome(outcome, "eval_api");
+  const value = requirePublicReadView(() =>
+    fixedReadValueView(code, requireOutcome(outcome, "eval_api")),
+  );
   const result = { value };
   const evidence = writeVerbEvidence(
     "eval_api",

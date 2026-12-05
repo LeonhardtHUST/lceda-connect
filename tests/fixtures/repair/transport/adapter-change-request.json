@@ -1,0 +1,24 @@
+{
+  "changeId": "W02-transport-adapter-v1",
+  "fromRole": "transport-w02",
+  "currentContractVersion": "contract-v1",
+  "reason": "Wire safe target selection, explicit restrictions, and operation status to ROOT-owned adapters without altering the frozen MCP envelope or advertising unsupported writes.",
+  "producer": "W02: src/bridge/{protocol,client,server}.ts, src/eda/exec.ts, src/cdp/{eval,pickPage,session,wsClient}.ts",
+  "consumers": ["ROOT: src/eda/verbs.ts", "ROOT: src/bridge/mcpTools.ts", "ROOT: src/cdp/mcpTools.ts", "ROOT: src/eda/mcpTools.ts", "W05 DISCOVERY/RECOVERY", "LIVE validation owner"],
+  "proposedFields": [
+    "Pass bounded timeoutMs, caller AbortSignal, operationId and exactly one selector via RoutedPayload/ExecContext. The transport target shape is channel/serverInstanceId/sessionEpoch/transportTargetId with optional documentUuid/documentType for sampled reads. A full TargetRef adds projectUuid and stable PCB identity; no production write adapter can prove that binding.",
+    "Consume RoutedOutcome.operation where supplied. Preserve target/error/operation details from EdaVerbError and BridgeClientError as bounded error diagnostics or independently advertised v1 output. Use not_started only on positive local preflight evidence. Do not map completed transport reads to goalSatisfied without independent domain checks.",
+    "Bridge.executeWithReceipt(port, code, opts) exposes operation. operationStatus(port, {operationId, serverInstanceId}, opts) makes authenticated, status-only HTTP GET against the original endpoint. Scope/redact any status projection; do not expose unrestricted receipt data or follow an active window as recovery. Map UNKNOWN to status/wait/readback only where implemented and authorized.",
+    "Map TRANSPORT_WRITE_RESTRICTED (no auth executor, fixed-read-only endpoint), TARGET_IDENTITY_INSUFFICIENT, TARGET_CHANGED, TARGET_AMBIGUOUS, OPERATION_UNKNOWN, OPERATION_STATUS_UNAVAILABLE, OPERATION_EXPIRED and OPERATION_NOT_FOUND. A CDP unknown read has no status archive; readback is a new read, not execution termination proof.",
+    "CDP Runtime.evaluate generic API bodies are refused and UI eval accepts only the fixed document.readyState / document.visibilityState reads. Retain dedicated read-only tools instead of suggesting confirm overrides. For arbitrary bridge code/route/DRC/DRC-bearing board probe, surface restricted at discovery/preflight. To restore board observation split a separately audited read-only payload from DRC and request a deliberate allowlist addition.",
+    "Audit and gate other editor mutation SDK/MCP paths (CDP input, doc activation, screenshot layer modifications, etc.) at their owning adapters rather than claiming they participate in W02 isolation. Do not present those as alternative routes for a restricted/unknown write."
+  ],
+  "pathsAndOwners": ["ROOT: existing verbs and MCP wrappers; W02 did not edit them", "W02: scoped producers and transport tests only"],
+  "compatibility": "Legacy advertised success schemas stay unchanged in shared wrappers. Arbitrary legacy execution is deliberately restricted, not passthrough; agent WebSocket execute is rejected. Legacy bridge EDA receipts correlate reads to window session only, not authenticated writes. Live durable write journal, trusted dispatch and cancel acknowledgement are inactive; Bridge read status is instance-local and bounded.",
+  "tests": ["vp test tests/repair/transport/transport.test.ts", "No live editor, historical scripts, or attack replay; ROOT owns stdio integration and independent acceptance."],
+  "rootDisposition": null,
+  "newContractVersion": null,
+  "acceptedSha": null,
+  "pathTransferRecord": null,
+  "interfaceApprovalGrantsWritePermission": false
+}

@@ -1,18 +1,19 @@
 import { z } from "zod";
 
-import {
-  ToolError,
-  defineTool,
-  requireConfirm,
-  type ToolDef,
-  type ToolContext,
-} from "../mcp/types.ts";
+import { isOpaqueReference } from "../cdp/documentView.ts";
+import { redact, redactDeep } from "../cdp/redact.ts";
+import { publicWindowLabel, publicWindowsView } from "./publicView.ts";
+import { FixedReadViewError, fixedReadValueView } from "../eda/readView.ts";
+import { planBridgeWindowRecovery } from "../mcp/resultPolicy.ts";
+import { ToolError, defineTool, type ToolDef, type ToolContext } from "../mcp/types.ts";
 import {
   BridgeClientError,
   bridgeErrorHint,
+  bridgeReadTargets,
   discover,
-  execute,
-  requireConnected,
+  discoverCandidates,
+  discoverReadEndpoint,
+  executeWithReceipt,
   selectWindow,
   windows,
 } from "./client.ts";
@@ -21,13 +22,17 @@ import {
   BRIDGE_PORT_END,
   BRIDGE_PORT_START,
   BRIDGE_SERVICE_ID,
+  WRITE_RESTRICTION,
+  bridgeAdvertisesPinnedReads,
+  isFixedEditorRead,
+  makeDeadline,
 } from "./protocol.ts";
 
 /**
  * bridge 相关的 MCP 工具。
  *
- * 数据面只有 HTTP：/health、/eda-windows、/execute。执行代码是写操作，
- * 默认不跑，必须显式 confirm。
+ * 通过 HTTP 探测和选择窗口；执行入口只接受内置固定只读脚本。
+ * 兼容确认不会授予任意代码执行权限。
  */
 
 function portRange(ctx: ToolContext): [number, number] {
@@ -36,7 +41,10 @@ function portRange(ctx: ToolContext): [number, number] {
 
 function rethrow(error: unknown): never {
   if (error instanceof BridgeClientError) {
-    throw new ToolError(error.code, error.message, { hint: bridgeErrorHint(error.code) });
+    throw new ToolError(error.code, redact(error.message), {
+      hint: bridgeErrorHint(error.code),
+      ...(error.details === undefined ? {} : { transport: redactDeep(error.details) }),
+    });
   }
   throw error;
 }
@@ -45,7 +53,8 @@ export const bridgeStatusTool = defineTool({
   name: "bridge_status",
   description:
     "查看本机 EasyEDA bridge 的运行状态：端口、EDA 窗口连接数、当前激活窗口、待处理请求数。" +
-    "只读 HTTP 探测，不会启动服务。找不到服务时返回 running: false，并按 lceda-bridge start 提示。",
+    "只读 HTTP 探测，不会启动服务。pinnedReadsAdvertised 只表示服务声明支持目标绑定读取，不代表已验证调用。" +
+    "找不到服务时返回 running: false。",
   input: {},
   annotations: { readOnlyHint: true, openWorldHint: false },
   handler: async (_args, ctx) => {
@@ -71,9 +80,10 @@ export const bridgeStatusTool = defineTool({
       service: health.service,
       edaConnected: Boolean(health.edaConnected),
       edaWindowCount: Number(health.edaWindowCount ?? 0),
-      activeWindowId: health.activeWindowId ?? null,
+      activeWindowId: publicWindowLabel(health.activeWindowId),
       pendingRequests: Number(health.pendingRequests ?? 0),
-      timestamp: health.timestamp,
+      ...(Number.isFinite(health.timestamp) && { timestamp: health.timestamp }),
+      pinnedReadsAdvertised: bridgeAdvertisesPinnedReads(health),
     };
   },
 });
@@ -81,14 +91,15 @@ export const bridgeStatusTool = defineTool({
 export const bridgeWindowsTool = defineTool({
   name: "bridge_windows",
   description:
-    "列出 bridge 上已注册的 EasyEDA 窗口（windowId、是否连着、是否是当前激活窗口）。" +
-    "执行代码报窗口断开时，先用它看还有哪些窗口，再用 bridge_select_window 切换。",
+    "核实发现范围只有一个 Bridge 端点后列出其 EasyEDA 窗口；多实例或未核实端口时停止。" +
+    "instanceVerified 仅表示健康读数与列表的实例标识一致，不是目标读写授权。" +
+    "可用显示未被脱敏的 ID 消除只读调用的歧义；脱敏标签不可作为目标。不要用另一个窗口重新派发结果未知的操作。",
   input: {},
   annotations: { readOnlyHint: true, openWorldHint: false },
   handler: async (_args, ctx) => {
     try {
       const [portFirst, portLast] = portRange(ctx);
-      const endpoint = await discover({
+      const endpoint = await discoverReadEndpoint({
         portFirst,
         portLast,
         host: ctx.cfg.bridge.host,
@@ -104,7 +115,18 @@ export const bridgeWindowsTool = defineTool({
         host: ctx.cfg.bridge.host,
         signal: ctx.signal,
       });
-      return { port: endpoint.port, ...list };
+      const expected = endpoint.health.serverInstanceId;
+      if (expected !== undefined && expected !== list.serverInstanceId) {
+        throw new BridgeClientError(
+          "TARGET_CHANGED",
+          "Bridge 实例在窗口观察期间发生变化或无法复核。",
+        );
+      }
+      return {
+        port: endpoint.port,
+        instanceVerified: typeof expected === "string" && expected.length > 0,
+        ...publicWindowsView(list),
+      };
     } catch (error) {
       rethrow(error);
     }
@@ -114,8 +136,8 @@ export const bridgeWindowsTool = defineTool({
 export const bridgeSelectWindowTool = defineTool({
   name: "bridge_select_window",
   description:
-    "把 bridge 的当前激活窗口切换成指定 windowId。之后不带 windowId 的 bridge_execute 都会打到这个窗口。" +
-    "windowId 从 bridge_windows 取；切换本身不修改设计数据。",
+    "把 bridge 的当前激活窗口切换成指定 windowId；不修改设计数据。" +
+    "windowId 从 bridge_windows 取；有多个候选时，bridge_execute 仍须显式指定目标。",
   input: {
     windowId: z.string().min(1).describe("目标窗口 id，如 bridge_windows 返回的 win-abc"),
   },
@@ -147,7 +169,7 @@ export const bridgeSelectWindowTool = defineTool({
       return {
         port: endpoint.port,
         success: true,
-        activeWindowId: result.activeWindowId ?? windowId,
+        activeWindowId: publicWindowLabel(result.activeWindowId ?? windowId),
       };
     } catch (error) {
       rethrow(error);
@@ -157,71 +179,128 @@ export const bridgeSelectWindowTool = defineTool({
 
 export const bridgeExecuteTool = defineTool({
   name: "bridge_execute",
+  executionAvailability: "restricted",
   description:
-    "在正在运行的 EasyEDA Pro 编辑器里执行代码，返回 return 的结果。" +
-    "code 必须是 `async function(eda){ ... }` 的函数体，并且用 return 交出结果；" +
-    "所有返回 Promise 的 API 必须 await。PCB 坐标与尺寸单位是 mil（1mil = 0.0254mm）；" +
-    "枚举参数用文档里的成员名（如 EPCB_LayerId.TOP），不要猜数字。" +
-    "会执行任意代码、可能创建或修改图元，属于写操作：先确认影响，再以 confirm: true 调用。",
+    "受限 Bridge 兼容入口，只允许与服务端内置只读脚本完全匹配的代码。" +
+    "配置的端口范围内必须只发现一个 Bridge 实例，目标窗口必须唯一；无法确认执行结果时不会重发。" +
+    "confirm 不会绕过服务端策略。" +
+    "此兼容入口仍需 confirm；常规调用请使用专用文档或板面观察工具。",
   input: {
-    code: z
-      .string()
-      .min(1)
-      .describe("函数体源码，如 `return await eda.dmt_Project.getCurrentProjectInfo();`"),
-    windowId: z.string().optional().describe("目标窗口 id；缺省用当前激活窗口"),
+    code: z.string().min(1).describe("内置受审计脚本的完整固定源码"),
+    windowId: z.string().optional().describe("目标窗口 id；不指定时仅接受唯一候选"),
     timeoutMs: z
       .number()
       .int()
       .min(1_000)
       .max(120_000)
       .optional()
-      .describe("客户端等待上限（毫秒，默认 35000；服务端自身 30 秒超时）"),
-    confirm: z.boolean().optional().describe("写操作确认；不带时只返回预演信息，不执行"),
+      .describe("发现、选择与等待共用的时间预算（毫秒，默认 35000）"),
+    confirm: z.boolean().optional().describe("兼容确认字段，不代表服务端授权"),
   },
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: true,
-    idempotentHint: false,
-    openWorldHint: false,
-  },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   handler: async ({ code, windowId, timeoutMs, confirm }, ctx) => {
-    requireConfirm(confirm, {
-      tool: "bridge_execute",
-      windowId: windowId ?? "(active)",
-      code: code.length > 500 ? `${code.slice(0, 500)}…` : code,
-    });
     if (Buffer.byteLength(code, "utf8") > BRIDGE_MAX_CODE_BYTES) {
       throw new ToolError("CODE_TOO_LARGE", `code 超过 ${BRIDGE_MAX_CODE_BYTES} 字节上限。`);
     }
+    if (!isFixedEditorRead(code)) {
+      throw new ToolError("TRANSPORT_WRITE_RESTRICTED", WRITE_RESTRICTION);
+    }
+    if (confirm !== true) {
+      throw new ToolError("CONFIRM_REQUIRED", "固定只读脚本的兼容入口需要 confirm: true。", {
+        preview: {
+          tool: "bridge_execute",
+          windowId: windowId === undefined ? "(unique)" : redact(windowId),
+        },
+      });
+    }
+    const deadline = makeDeadline(timeoutMs ?? 35_000);
+    const signal = AbortSignal.any([ctx.signal, deadline.signal]);
+    const host = ctx.cfg.bridge.host;
     try {
       const [portFirst, portLast] = portRange(ctx);
-      const endpoint = await discover({
-        portFirst,
-        portLast,
-        host: ctx.cfg.bridge.host,
-        signal: ctx.signal,
-      });
-      if (!endpoint) {
+      const endpoints = await discoverCandidates({ portFirst, portLast, host, signal });
+      if (endpoints.length === 0) {
         throw new BridgeClientError(
           "NO_BRIDGE",
           `端口区间 ${portFirst}-${portLast} 里没有 ${BRIDGE_SERVICE_ID}`,
         );
       }
-      await requireConnected(endpoint.port, { host: ctx.cfg.bridge.host, signal: ctx.signal });
-      const result = await execute(endpoint.port, code, {
-        windowId,
-        timeoutMs,
-        host: ctx.cfg.bridge.host,
-        signal: ctx.signal,
+      if (endpoints.length !== 1) {
+        throw new BridgeClientError(
+          "TARGET_AMBIGUOUS",
+          "发现多个 Bridge 实例，请缩小已配置的端口范围。",
+          {
+            ports: endpoints.map(({ port }) => port),
+          },
+        );
+      }
+      const endpoint = endpoints[0]!;
+      if (!bridgeAdvertisesPinnedReads(endpoint.health)) {
+        throw new ToolError(
+          "BRIDGE_READ_PROTOCOL_UNSUPPORTED",
+          "该 Bridge 未声明支持目标绑定读取。请使用兼容版本，不要降级执行协议。",
+          { port: endpoint.port },
+        );
+      }
+      const remainingForList = deadline.remaining();
+      signal.throwIfAborted();
+      if (!remainingForList) throw new BridgeClientError("TIMEOUT", "窗口选择前已耗尽读取预算。");
+      const listed = await windows(endpoint.port, { host, signal, timeoutMs: remainingForList });
+      const targets = bridgeReadTargets(listed, endpoint.health.serverInstanceId).filter(
+        (target) => windowId === undefined || target.transportTargetId === windowId,
+      );
+      if (targets.length !== 1) {
+        // Only this guard has the original complete enumeration. Never derive hints by parsing errors.
+        const candidateIds = targets.map(({ transportTargetId }) =>
+          isOpaqueReference(transportTargetId) &&
+          publicWindowLabel(transportTargetId) === transportTargetId
+            ? transportTargetId
+            : null,
+        );
+        const recovery = planBridgeWindowRecovery(
+          {
+            candidateIds,
+            candidatesComplete: candidateIds.every((id) => id !== null),
+          },
+          ctx.registrySnapshot,
+        );
+        throw new ToolError(
+          targets.length === 0 ? "NOT_CONNECTED" : "TARGET_AMBIGUOUS",
+          targets.length === 0
+            ? "没有匹配的已连接 Bridge 窗口；未派发读取。"
+            : "未唯一选中 Bridge 窗口；未派发读取。",
+          { port: endpoint.port, observedCandidateCount: targets.length, recovery },
+        );
+      }
+      const remainingForRead = deadline.remaining();
+      signal.throwIfAborted();
+      if (!remainingForRead) throw new BridgeClientError("TIMEOUT", "派发前已耗尽读取预算。");
+      const pinned = targets[0]!;
+      const receipt = await executeWithReceipt(endpoint.port, code, {
+        target: pinned,
+        timeoutMs: remainingForRead,
+        host,
+        signal,
       });
       return {
         port: endpoint.port,
-        windowId: windowId ?? endpoint.health.activeWindowId ?? null,
-        result,
+        windowId: publicWindowLabel(pinned.transportTargetId),
+        result: fixedReadValueView(code, receipt.result),
       };
     } catch (error) {
-      if (ctx.signal.aborted) throw new ToolError("CANCELLED", "bridge 请求已取消");
-      rethrow(error);
+      // Presentation errors report no valid readout, not permission to retry.
+      if (error instanceof FixedReadViewError) {
+        throw new ToolError(error.code, error.message, {
+          read: error.read,
+          reasonCode: error.viewReason,
+          retrySafe: false,
+        });
+      }
+      // Client cancellation is not proof that a dispatched operation stopped.
+      if (error instanceof BridgeClientError) rethrow(error);
+      if (ctx.signal.aborted) throw new ToolError("CANCELLED", "bridge 请求在派发前已取消。");
+      if (deadline.signal.aborted) throw new ToolError("TIMEOUT", "派发前已耗尽读取预算。");
+      throw error;
     }
   },
 });

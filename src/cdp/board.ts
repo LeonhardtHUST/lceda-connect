@@ -2,9 +2,14 @@ import { CdpError, clipText } from "./errors.ts";
 import { DEFAULT_CDP_HOST, resolveEndpoint } from "./discover.ts";
 import { apiExpression } from "./eval.ts";
 import { DETECT_JS, STATE_KEYS, UNWRITABLE_HINT } from "./modalProbe.ts";
-import { PageSelectionError, pickPage } from "./pickPage.ts";
+import {
+  PageSelectionError,
+  pickPage,
+  readPageSelectionEvidence,
+  type PageSelectionEvidence,
+} from "./pickPage.ts";
 import { CdpSession } from "./session.ts";
-import { listTargets, type CdpTarget } from "./targets.ts";
+import { hasCompleteMatchEvidence, listTargetSnapshot, type CdpTarget } from "./targets.ts";
 
 /**
  * 底板访问层：连窗口、在扩展 API 上下文里求值、按统一形状读编辑器状态。
@@ -30,6 +35,17 @@ export class BoardError extends CdpError {
     });
     this.name = "BoardError";
   }
+}
+
+export interface BoardSelectionEvidence extends PageSelectionEvidence {
+  readonly port: number;
+}
+
+const boardSelectionEvidence = new WeakMap<BoardError, BoardSelectionEvidence>();
+
+/** A local preflight snapshot, not a document identity or authorization to act. */
+export function readBoardSelectionEvidence(error: unknown): BoardSelectionEvidence | undefined {
+  return error instanceof BoardError ? boardSelectionEvidence.get(error) : undefined;
 }
 
 export interface BoardButton {
@@ -119,8 +135,16 @@ export class Board {
       );
     }
 
-    const targets = await listTargets(host, endpoint.port, undefined, options.signal);
-    const page = selectBoardPage(targets, match, options);
+    const snapshot = await listTargetSnapshot(host, endpoint.port, undefined, options.signal);
+    if (
+      !snapshot.complete ||
+      (match !== "" && !hasCompleteMatchEvidence(snapshot.targets, match))
+    ) {
+      throw new BoardError("CDP 未返回完整的窗口列表；未连接目标窗口。", {
+        code: "CDP_TARGET_LIST_INCOMPLETE",
+      });
+    }
+    const page = selectBoardPage(snapshot.targets, match, options, endpoint.port);
 
     const wsUrl = page.webSocketDebuggerUrl;
     if (typeof wsUrl !== "string" || wsUrl === "") {
@@ -211,6 +235,7 @@ function selectBoardPage(
   targets: readonly CdpTarget[],
   match: string,
   options: BoardOptions,
+  port: number,
 ): CdpTarget {
   try {
     return pickPage(targets, {
@@ -220,9 +245,13 @@ function selectBoardPage(
     });
   } catch (error) {
     if (error instanceof PageSelectionError) {
-      throw new BoardError(`选页无唯一匹配（${match}）：${error.message}`, {
+      const failure = new BoardError(`选页无唯一匹配：${error.message}`, {
         code: "PAGE_SELECTION",
+        cause: error,
       });
+      const evidence = readPageSelectionEvidence(error);
+      if (evidence) boardSelectionEvidence.set(failure, Object.freeze({ ...evidence, port }));
+      throw failure;
     }
     throw error;
   }

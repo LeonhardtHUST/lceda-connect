@@ -1,12 +1,9 @@
-/**
- * 副作用表达式拦截。
- *
- * 只读判定采用严格白名单：只有纯 JSON 值、四个固定的 document 只读属性，
- * 或单条 A/eda 查询调用（参数必须是 JSON 字面量）可以直接执行。
- * 其余写法一律要求确认；旧模式列表只用于生成原因提示，不参与放行。
- */
+import { LOCAL_READ_EFFECTS, UNKNOWN_EFFECTS } from "../core/effectPolicy.ts";
+import type { EffectSpec } from "../core/effectPolicy.ts";
+import { isSensitiveKey, redactDeep, redactDocumentUrl, REDACTED } from "./redact.ts";
 
-export const SIDE_EFFECT_PATTERNS: readonly string[] = [
+/** Legacy diagnostics only. These patterns do not authorize execution or prove an effect. */
+export const SIDE_EFFECT_PATTERNS: readonly string[] = Object.freeze([
   String.raw`\.click\s*\(`,
   String.raw`\.dispatchEvent\s*\(`,
   String.raw`\.value\s*=(?!=)`,
@@ -21,356 +18,298 @@ export const SIDE_EFFECT_PATTERNS: readonly string[] = [
   String.raw`localStorage\s*\.\s*set`,
   String.raw`sessionStorage\s*\.\s*set`,
   String.raw`\beval\s*\(`,
-];
-
-const COMPILED = SIDE_EFFECT_PATTERNS.map((pattern) => new RegExp(pattern));
-const ASSIGNMENT_RE =
-  /(?:\+\+|--|(?:\+=|-=|\*=|\/=|%=|\*\*=|&=|\|=|\^=|&&=|\|\|=|\?\?=)|(?<![=!<>])=(?!=|>))/;
-const DOCUMENT_READ_RE = /^document\.(?:title|URL|documentURI|readyState)$/;
-/** 单条 A.<ns>.<query>(<args>)；参数里的括号交给 JSON 校验兜底。 */
-const API_CALL_RE = /^(?:A|eda)\.([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\(([\s\S]*)\)$/;
-const ALLOWED_QUERY_RE = /^(?:get|is|has|list|find|query|search)[A-Z_][\w$]*$/;
-const FORBIDDEN_NAMESPACES: ReadonlySet<string> = new Set([
-  "constructor",
-  "__proto__",
-  "prototype",
-  "caller",
-  "callee",
 ]);
-const FORBIDDEN_PATTERNS: readonly [string, RegExp][] = [
-  ["window", /\bwindow\b/],
-  ["globalThis", /\bglobalThis\b/],
-  ["self", /\bself\b/],
-  ["top", /\btop\b/],
-  ["parent", /\bparent\b/],
-  ["frames", /\bframes\b/],
-  ["Reflect", /\bReflect\b/],
-  ["Function", /\bFunction\b/],
-  ["eval", /\beval\s*\(/],
-  ["import", /\bimport\s*\(/],
-  ["require", /\brequire\s*\(/],
-  ["fetch", /\bfetch\s*\(/],
-  ["XMLHttpRequest", /\bXMLHttpRequest\b/],
-  ["WebSocket", /\bWebSocket\b/],
-  ["EventSource", /\bEventSource\b/],
-  ["navigator.sendBeacon", /\bnavigator\s*\.\s*sendBeacon\s*\(/],
-  ["location", /\blocation\b/],
-  ["document.cookie", /\bdocument\s*\.\s*cookie\b/],
-  ["localStorage", /\blocalStorage\b/],
-  ["sessionStorage", /\bsessionStorage\b/],
-  ["indexedDB", /\bindexedDB\b/],
-  ["postMessage", /\bpostMessage\s*\(/],
-  ["dispatchEvent", /\bdispatchEvent\s*\(/],
-  [".click(", /\.click\s*\(/],
-  ["setTimeout", /\bsetTimeout\s*\(/],
-  ["setInterval", /\bsetInterval\s*\(/],
-  ["constructor", /\bconstructor\b/],
-  ["__proto__", /\b__proto__\b/],
-  ["prototype", /\bprototype\b/],
-];
+const COMPILED = SIDE_EFFECT_PATTERNS.map((pattern) => new RegExp(pattern));
 
-export interface EvalClassification {
-  readonly: boolean;
-  reasons: string[];
-  stripped: string;
-}
+const MAX_EXPRESSION_LENGTH = 16_384;
+const API_CALL = /^(A|eda)\.([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\s*\(([\s\S]*)\)$/;
+const API_PREFIX = /^(?:return[^\S\r\n\u2028\u2029]+(?:await\s+)?|await\s+)/;
+const DOCUMENT_PROPERTY = /^document\.(title|URL|documentURI|readyState|visibilityState)$/;
 
-interface ScannedSource {
-  /** 注释替换为空格、字符串逐字保留后的源码。 */
-  code: string;
-  error: string | null;
-  backslashOutsideString: boolean;
-  regexOrDivisionOutsideString: boolean;
-  semicolonOutsideString: boolean;
-}
+const NETWORK_READ: EffectSpec = Object.freeze({ ...LOCAL_READ_EFFECTS, network: true });
+const SENSITIVE_READ: EffectSpec = Object.freeze({ ...LOCAL_READ_EFFECTS, sensitiveRead: true });
+const MUTATION: EffectSpec = Object.freeze({ ...LOCAL_READ_EFFECTS, read: false, mutation: true });
+const DESTRUCTIVE_MUTATION: EffectSpec = Object.freeze({ ...MUTATION, destructive: true });
 
-/**
- * 只剥离注释，字符串保持原样。
- *
- * 只读判定不能把字符串内容当成代码（会误报），也不能把字符串吞掉后让
- * 非法结构看起来合法（例如 `A.x.getY("/*") ; sideEffect()`）。
- */
-function scanSource(source: string): ScannedSource {
-  let code = "";
-  let state: "code" | "lineComment" | "blockComment" | "single" | "double" = "code";
-  let backslashOutsideString = false;
-  let regexOrDivisionOutsideString = false;
-  let semicolonOutsideString = false;
-  for (let index = 0; index < source.length; index += 1) {
-    const current = source[index] ?? "";
-    const next = source[index + 1] ?? "";
-    if (state === "code") {
-      if (current === "/" && next === "/") {
-        code += "  ";
-        index += 1;
-        state = "lineComment";
-      } else if (current === "/" && next === "*") {
-        code += "  ";
-        index += 1;
-        state = "blockComment";
-      } else if (current === "'") {
-        code += current;
-        state = "single";
-      } else if (current === '"') {
-        code += current;
-        state = "double";
-      } else if (current === "\\") {
-        backslashOutsideString = true;
-        code += current;
-      } else if (current === "/") {
-        regexOrDivisionOutsideString = true;
-        code += current;
-      } else {
-        if (current === ";") semicolonOutsideString = true;
-        code += current;
-      }
-    } else if (state === "lineComment") {
-      if (current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029") {
-        code += current;
-        state = "code";
-      } else {
-        code += " ";
-      }
-    } else if (state === "blockComment") {
-      if (current === "*" && next === "/") {
-        code += "  ";
-        index += 1;
-        state = "code";
-      } else {
-        code +=
-          current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029"
-            ? current
-            : " ";
-      }
-    } else {
-      // 字符串状态：逐字保留，避免注释标记或括号被吞掉。
-      if (current === "\\") {
-        const escaped = source[index + 1];
-        if (escaped === undefined) {
-          return {
-            code,
-            error: "unterminated string literal",
-            backslashOutsideString,
-            regexOrDivisionOutsideString,
-            semicolonOutsideString,
-          };
-        }
-        code += current + escaped;
-        index += 1;
-      } else if (
-        (state === "single" && current === "'") ||
-        (state === "double" && current === '"')
-      ) {
-        code += current;
-        state = "code";
-      } else {
-        code += current;
-      }
-    }
-  }
-  let error: string | null = null;
-  if (state === "blockComment") error = "unterminated block comment";
-  else if (state === "single" || state === "double") error = "unterminated string literal";
-  return {
-    code,
-    error,
-    backslashOutsideString,
-    regexOrDivisionOutsideString,
-    semicolonOutsideString,
+/** A public name alone cannot make an arbitrary observed value public. */
+const publicUrlRules: Readonly<Record<string, RegExp | null>> = Object.freeze({
+  page: /^P?[0-9]{1,6}$/,
+  view: /^(?:pcb|sch|schematic|board|list|grid|2d|3d)$/i,
+  mode: /^(?:edit|editor|read|view|viewer|readonly)$/i,
+  documentType: /^(?:pcb|sch|schematic|project|[0-9]{1,2})$/i,
+  lang: /^[a-z]{2,3}(?:[-_][a-z]{2})?$/i,
+  locale: /^[a-z]{2,3}(?:[-_][a-z]{2})?$/i,
+  嘉立创示例_参数: /^演示值$/,
+  嘉立创示例_不存在: null,
+});
+export const PUBLIC_URL_PARAM_KEYS = Object.freeze(Object.keys(publicUrlRules));
+
+function publicUrlValue(name: string) {
+  const rule = publicUrlRules[name];
+  return (value: unknown): string | null => {
+    if (value === null || value === undefined) return null;
+    return typeof value === "string" && value.trim() === value && rule?.test(value)
+      ? value
+      : REDACTED;
   };
 }
 
-function isJsonValue(source: string): boolean {
-  try {
-    JSON.parse(source);
-    return true;
-  } catch {
-    return false;
-  }
+function boundedString(value: unknown, max = 256): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= max &&
+    !/[\u0000-\u001f\u007f]/u.test(value)
+  );
 }
 
-/** 参数只接受 JSON 字面量：`[` + args + `]` 必须能被 JSON.parse 解析。 */
-function isJsonArguments(args: string): boolean {
-  try {
-    return Array.isArray(JSON.parse(`[${args}]`) as unknown);
-  } catch {
-    return false;
-  }
+const noArgs = (args: unknown[]): boolean => args.length === 0;
+const oneString = (args: unknown[]): boolean => args.length === 1 && boundedString(args[0]);
+const oneKeyword = (args: unknown[]): boolean => args.length === 1 && boundedString(args[0], 128);
+const ids = (args: unknown[]): boolean =>
+  args.length === 1 &&
+  (boundedString(args[0]) ||
+    (Array.isArray(args[0]) &&
+      args[0].length > 0 &&
+      args[0].length <= 128 &&
+      args[0].every((id: unknown) => boundedString(id))));
+
+interface ReadRule {
+  readonly validate: (args: unknown[]) => boolean;
+  readonly effects: EffectSpec;
+  readonly signature: string;
 }
 
-/** 将非代码字面量替换为空格，保留换行与字符位置，避免字符串内容误报。 */
+function readRule(
+  signature: string,
+  validate: ReadRule["validate"],
+  effects = LOCAL_READ_EFFECTS,
+): ReadRule {
+  return Object.freeze({ signature, validate, effects });
+}
+
+// Subset of the shipped API reference, not a naming convention. Use conservative overloads.
+// The lib_*.search APIs can query the system library; read-only does not mean offline.
+export const AUDITED_API_READS: Readonly<Record<string, ReadRule>> = Object.freeze({
+  "dmt_SelectControl.getCurrentDocumentInfo": readRule("()", noArgs),
+  "dmt_Board.getCurrentBoardInfo": readRule("()", noArgs),
+  "pcb_Net.getAllNets": readRule("()", noArgs),
+  "pcb_Net.getNet": readRule("(name: string)", oneString),
+  "sch_Net.getAllNets": readRule("()", noArgs),
+  "sch_Net.getNet": readRule("(name: string)", oneString),
+  "pcb_PrimitiveLine.get": readRule("(id: string | string[])", ids),
+  "pcb_PrimitiveLine.getAll": readRule("()", noArgs),
+  "pcb_PrimitiveComponent.get": readRule("(id: string | string[])", ids),
+  "pcb_PrimitiveComponent.getAll": readRule("()", noArgs),
+  "pcb_PrimitivePad.get": readRule("(id: string | string[])", ids),
+  "pcb_PrimitivePad.getAll": readRule("()", noArgs),
+  "pcb_PrimitiveVia.get": readRule("(id: string | string[])", ids),
+  "pcb_PrimitiveString.get": readRule("(id: string | string[])", ids),
+  "sch_PrimitiveComponent.get": readRule("(id: string | string[])", ids),
+  "sch_PrimitiveWire.get": readRule("(id: string | string[])", ids),
+  "lib_Device.search": readRule("(keyword: string)", oneKeyword, NETWORK_READ),
+  "lib_Footprint.search": readRule("(keyword: string)", oneKeyword, NETWORK_READ),
+  "lib_Symbol.search": readRule("(keyword: string)", oneKeyword, NETWORK_READ),
+  "sys_Window.getUrlParam": readRule("(publicKey: string)", oneString),
+});
+
+// These names are recognized for diagnostics only; the read adapter never dispatches them.
+const KNOWN_MUTATIONS = new Map<string, EffectSpec>([
+  ["pcb_PrimitiveLine.delete", DESTRUCTIVE_MUTATION],
+  ["pcb_PrimitiveComponent.delete", DESTRUCTIVE_MUTATION],
+  ["pcb_PrimitiveLine.modify", MUTATION],
+  ["pcb_PrimitiveLine.create", MUTATION],
+  ["pcb_Document.autoRouting", MUTATION],
+  ["dmt_EditorControl.activateDocument", MUTATION],
+  ["sys_Window.urlPushState", MUTATION],
+  ["sys_Window.urlReplaceState", MUTATION],
+]);
+
+export type ReadEvalContext = "api" | "ui" | "bridge";
+export type EvalReasonCode =
+  | "registered_read"
+  | "unsupported_expression"
+  | "unknown_method"
+  | "unsupported_arguments"
+  | "known_mutation"
+  | "sensitive_read"
+  | "unknown_url_key";
+
+export interface EvalClassification {
+  /** Compatibility predicate: only a local read not requiring special output projection. */
+  readonly: boolean;
+  reasons: string[];
+  stripped: string;
+  code: EvalReasonCode;
+  effects: EffectSpec;
+}
+
+interface Classified extends EvalClassification {
+  /** Regenerated source. Never forward the original user string in the restricted lane. */
+  plan?: {
+    readonly verb: string;
+    readonly source: string;
+    readonly sanitize: (value: unknown) => unknown;
+  };
+}
+
+/** Mask comment/string contents in legacy diagnostics, without using the result to approve code. */
 export function stripJavaScriptLiterals(code: string): string {
-  let out = "";
-  let state: "code" | "lineComment" | "blockComment" | "single" | "double" | "template" = "code";
-  let escaped = false;
-  for (let index = 0; index < code.length; index += 1) {
-    const current = code[index] ?? "";
-    const next = code[index + 1] ?? "";
-    if (state === "code") {
-      if (current === "/" && next === "/") {
-        out += "  ";
-        index += 1;
-        state = "lineComment";
-      } else if (current === "/" && next === "*") {
-        out += "  ";
-        index += 1;
-        state = "blockComment";
-      } else if (current === "'") {
-        out += " ";
-        state = "single";
-        escaped = false;
-      } else if (current === '"') {
-        out += " ";
-        state = "double";
-        escaped = false;
-      } else if (current === "`") {
-        out += " ";
-        state = "template";
-        escaped = false;
-      } else {
-        out += current;
-      }
-    } else if (state === "lineComment") {
-      if (current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029") {
-        out += current;
-        state = "code";
-      } else {
-        out += " ";
-      }
-    } else if (state === "blockComment") {
-      if (current === "*" && next === "/") {
-        out += "  ";
-        index += 1;
-        state = "code";
-      } else {
-        out +=
-          current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029"
-            ? current
-            : " ";
-      }
-    } else {
-      if (escaped) {
-        out +=
-          current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029"
-            ? current
-            : " ";
-        escaped = false;
-      } else if (current === "\\") {
-        out += " ";
-        escaped = true;
-      } else if (
-        (state === "single" && current === "'") ||
-        (state === "double" && current === '"') ||
-        (state === "template" && current === "`")
-      ) {
-        out += " ";
-        state = "code";
-      } else {
-        out +=
-          current === "\n" || current === "\r" || current === "\u2028" || current === "\u2029"
-            ? current
-            : " ";
-      }
-    }
-  }
-  return out;
+  return code.replace(
+    /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|`(?:\\[\s\S]|[^`\\])*(?:`|$)/gu,
+    (part) => part.replace(/[^\r\n\u2028\u2029]/gu, " "),
+  );
 }
 
-/** 以严格白名单判断表达式是否能直接执行；reasons 用于确认预览。 */
-export function classifyEval(expression: string): EvalClassification {
-  const stripped = stripJavaScriptLiterals(expression);
-  const reasons: string[] = [];
-  const trimmed = expression.trim();
-  if (!trimmed) return { readonly: true, reasons, stripped };
-
-  // 模板/标签模板一律拒绝：不做插值分析，避免把标签调用当成普通字符串。
-  if (trimmed.includes("`")) {
-    reasons.push("template literals and tagged templates are not allowed");
-    return { readonly: false, reasons, stripped };
-  }
-
-  const scanned = scanSource(trimmed);
-  if (scanned.error) {
-    reasons.push(scanned.error);
-    return { readonly: false, reasons, stripped };
-  }
-  if (scanned.backslashOutsideString) {
-    reasons.push("backslash outside a string literal (Unicode escapes) is not allowed");
-    return { readonly: false, reasons, stripped };
-  }
-  if (scanned.regexOrDivisionOutsideString) {
-    reasons.push("regular expression literals and division are not allowed");
-    return { readonly: false, reasons, stripped };
-  }
-
-  let core = scanned.code.trim();
-  if (core.endsWith(";")) core = core.slice(0, -1).trimEnd();
-  const prefix = /^(?:return\s+await|await)\s+/.exec(core);
-  if (prefix) core = core.slice(prefix[0].length).trimStart();
-  if (core.endsWith(";")) {
-    reasons.push("multiple statements are not allowed (only one trailing semicolon)");
-    return { readonly: false, reasons, stripped };
-  }
-  if (!core) return { readonly: true, reasons, stripped };
-
-  if (DOCUMENT_READ_RE.test(core) || isJsonValue(core)) {
-    return { readonly: true, reasons, stripped };
-  }
-
-  const call = API_CALL_RE.exec(core);
-  if (call) {
-    const namespace = call[1] ?? "";
-    const method = call[2] ?? "";
-    const args = call[3] ?? "";
-    if (FORBIDDEN_NAMESPACES.has(namespace)) {
-      reasons.push(`namespace "${namespace}" is not allowed`);
-    } else if (!ALLOWED_QUERY_RE.test(method)) {
-      reasons.push(
-        `method "${method}" is not a permitted read-only query (get/is/has/list/find/query/search + [A-Z_] suffix)`,
-      );
-    } else if (!isJsonArguments(args)) {
-      reasons.push(
-        "arguments must be JSON literals (no variables, functions, or object shorthand)",
-      );
-    } else {
-      return { readonly: true, reasons: [], stripped };
-    }
-    return { readonly: false, reasons, stripped };
-  }
-
-  if (/\bwith\s*\(/.test(core)) reasons.push("with statements are not allowed");
-  if (/\bnew\b/.test(core)) reasons.push("constructor calls (new) are not allowed");
-  if (/\bObject\s*\./.test(core)) reasons.push("Object API calls are not allowed");
-  if (/=>/.test(stripped)) reasons.push("arrow functions are not allowed");
-  if (/\.then\s*\(/.test(core)) reasons.push("promise chains and callbacks are not allowed");
-  if (/^(?:A|eda)\b/.test(core)) {
-    reasons.push("A/eda may only be used as a single A.<namespace>.<query>(<JSON args>) call");
-  }
-  if (ASSIGNMENT_RE.test(stripped) && !reasons.includes("assignment")) reasons.push("assignment");
-  for (const [name, pattern] of FORBIDDEN_PATTERNS) {
-    if (pattern.test(stripped) && !reasons.includes(name)) reasons.push(name);
-  }
-  if (
-    scanned.semicolonOutsideString &&
-    !reasons.some((reason) => reason.includes("multiple statements"))
-  ) {
-    reasons.push("multiple statements are not allowed");
-  }
-  if (reasons.length === 0) reasons.push("expression is not a whitelisted read-only form");
-  return { readonly: false, reasons, stripped };
+function safeSerializedValue(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
-/** 表达式是否疑似有副作用；保留旧 API 名称。 */
+function safeLiteral(value: unknown): string {
+  // Preserve JSON semantics for standalone objects, not JS object literal semantics.
+  return `JSON.parse(${safeSerializedValue(JSON.stringify(value))})`;
+}
+
+function classify(expression: string, context?: ReadEvalContext): Classified {
+  const stripped =
+    expression.length <= MAX_EXPRESSION_LENGTH ? stripJavaScriptLiterals(expression) : "";
+  const refuse = (code: EvalReasonCode, reason: string, effects = UNKNOWN_EFFECTS): Classified => ({
+    readonly: false,
+    reasons: [reason],
+    stripped,
+    code,
+    effects,
+  });
+  if (expression.length > MAX_EXPRESSION_LENGTH) {
+    return refuse("unsupported_expression", "expression exceeds the restricted lane size limit");
+  }
+  let core = expression.trim().replace(/;$/, "").trimEnd();
+  if (context !== "ui") core = core.replace(API_PREFIX, "");
+  const fromExpression = (value: string) =>
+    context === "api" || context === "bridge" ? `return ${value};` : value;
+  const accept = (
+    verb: string,
+    value: string,
+    effects = LOCAL_READ_EFFECTS,
+    sanitize: (value: unknown) => unknown = redactDeep,
+  ): Classified => {
+    const reasons = effects.network
+      ? ["registered catalog read requires network capability"]
+      : sanitize !== redactDeep
+        ? ["registered URL read requires an output projection"]
+        : [];
+    return {
+      readonly: reasons.length === 0,
+      reasons,
+      stripped,
+      code: "registered_read",
+      effects,
+      plan: { verb, source: fromExpression(value), sanitize },
+    };
+  };
+
+  if (core === "document.cookie")
+    return refuse("sensitive_read", "document cookie access is sensitive", SENSITIVE_READ);
+  if (context !== "api" && context !== "bridge") {
+    const documentProperty = DOCUMENT_PROPERTY.exec(core)?.[1];
+    if (documentProperty) {
+      return accept(
+        `document.${documentProperty}`,
+        `document.${documentProperty}`,
+        LOCAL_READ_EFFECTS,
+        documentProperty === "URL" || documentProperty === "documentURI"
+          ? redactDocumentUrl
+          : redactDeep,
+      );
+    }
+  }
+  const call = API_CALL.exec(core);
+  if (call && context !== "ui") {
+    const [, root, namespace, method, literalArgs] = call;
+    if ((context === "api" && root !== "A") || (context === "bridge" && root !== "eda")) {
+      return refuse("unsupported_expression", "API root does not match the dispatch context");
+    }
+    const key = `${namespace}.${method}`;
+    const mutation = KNOWN_MUTATIONS.get(key);
+    if (mutation)
+      return refuse("known_mutation", "registered mutation is not a restricted read", mutation);
+    if (!Object.hasOwn(AUDITED_API_READS, key)) {
+      return refuse("unknown_method", "method is not in the audited read registry");
+    }
+    const rule = AUDITED_API_READS[key];
+    let args: unknown[];
+    try {
+      args = JSON.parse(`[${literalArgs}]`) as unknown[];
+    } catch {
+      return refuse(
+        "unsupported_arguments",
+        "arguments must be JSON literals matching the audited signature",
+      );
+    }
+    if (!rule.validate(args))
+      return refuse("unsupported_arguments", "arguments do not match the audited signature");
+    let sanitize: (value: unknown) => unknown = redactDeep;
+    if (key === "sys_Window.getUrlParam") {
+      const name = args[0] as string;
+      if (isSensitiveKey(name))
+        return refuse("sensitive_read", "URL parameter is sensitive", SENSITIVE_READ);
+      if (!Object.hasOwn(publicUrlRules, name))
+        return refuse("unknown_url_key", "URL parameter is not registered as public");
+      sanitize = publicUrlValue(name);
+    }
+    // All argument rules above accept only scalars or arrays of strings. The source contains no
+    // caller-selected property access, callbacks, environment selectors or executable fragments.
+    const invocation = `${root}.${namespace}.${method}(${args.map(safeSerializedValue).join(",")})`;
+    return accept(key, context ? `await ${invocation}` : invocation, rule.effects, sanitize);
+  }
+
+  try {
+    return accept("literal", safeLiteral(JSON.parse(core)));
+  } catch {
+    return refuse("unsupported_expression", "expression is not a registered read form");
+  }
+}
+
+/** Conservative legacy interface. Use prepareRegisteredRead for restricted adapter dispatch. */
+export function classifyEval(expression: string, context?: ReadEvalContext): EvalClassification {
+  const { readonly, reasons, stripped, code, effects } = classify(expression, context);
+  return { readonly, reasons, stripped, code, effects };
+}
+
+/** Canonical dispatch plus its mandatory output projection, or a stable refusal without source. */
+export function prepareRegisteredRead(
+  expression: string,
+  context: ReadEvalContext,
+):
+  | {
+      readonly ok: true;
+      readonly effects: EffectSpec;
+      readonly verb: string;
+      readonly source: string;
+      readonly sanitize: (value: unknown) => unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly code: EvalReasonCode;
+      readonly effects: EffectSpec;
+      readonly reasons: readonly string[];
+    } {
+  const result = classify(expression, context);
+  if (!result.plan)
+    return { ok: false, code: result.code, effects: result.effects, reasons: result.reasons };
+  return Object.freeze({ ok: true, effects: result.effects, ...result.plan });
+}
+
 export function hasSideEffects(expression: string): boolean {
   return !classifyEval(expression).readonly;
 }
 
-/** 命中的第一条旧规则，用于兼容旧调用方的错误文案。 */
 export function firstSideEffectPattern(expression: string): string | null {
-  const stripped = stripJavaScriptLiterals(expression);
-  for (let index = 0; index < COMPILED.length; index += 1) {
-    if (COMPILED[index]?.test(stripped)) return SIDE_EFFECT_PATTERNS[index] ?? null;
+  const result = classifyEval(expression);
+  for (const [index, pattern] of COMPILED.entries()) {
+    if (pattern.test(result.stripped)) return SIDE_EFFECT_PATTERNS[index] ?? null;
   }
-  const classification = classifyEval(expression);
-  return classification.reasons[0] ?? null;
+  return result.reasons[0] ?? null;
 }

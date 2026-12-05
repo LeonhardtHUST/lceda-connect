@@ -246,12 +246,11 @@ test("MCP 工具名与关键规则写进描述", () => {
   ]);
 
   const executeTool = bridgeTools.find((tool) => tool.name === "bridge_execute");
-  expect(executeTool?.description).toContain("async function(eda)");
-  expect(executeTool?.description).toContain("mil");
-  expect(executeTool?.description).toContain("await");
-  expect(executeTool?.description).toContain("枚举");
-  expect(executeTool?.annotations?.destructiveHint).toBe(true);
-  // 执行任意代码必须显式 confirm
+  expect(executeTool?.description).toContain("内置只读脚本");
+  expect(executeTool?.description).toContain("目标窗口必须唯一");
+  expect(executeTool?.description).toContain("confirm 不会绕过服务端策略");
+  expect(executeTool?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+  // 保留旧客户端的确认参数，但不开放任意代码。
   const input = executeTool?.input as Record<string, unknown>;
   expect(Object.keys(input)).toContain("confirm");
 

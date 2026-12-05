@@ -2,18 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, test } from "vite-plus/test";
+import { expect, test, vi } from "vite-plus/test";
 import WebSocket from "ws";
 
 import { health } from "../src/bridge/client.ts";
-import { rawDataText } from "../src/bridge/protocol.ts";
+import { BRIDGE_SERVICE_ID, rawDataText } from "../src/bridge/protocol.ts";
 import { startBridgeServer } from "../src/bridge/server.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { createMemoryIo } from "../src/core/io.ts";
 import { createServer, invokeTool } from "../src/mcp/server.ts";
 import { ToolError } from "../src/mcp/types.ts";
 import { capabilitySummary, lookupCapability } from "../src/eda/capabilities.ts";
-import { checkEnvironment, type ChannelCheck } from "../src/eda/channels.ts";
+import {
+  bridgeCheckFromEndpoint,
+  checkEnvironment,
+  type ChannelCheck,
+} from "../src/eda/channels.ts";
 import { runEdaCommand } from "../src/eda/cli.ts";
 import { writeEvidence } from "../src/eda/evidence.ts";
 import {
@@ -24,14 +28,25 @@ import {
   type CdpChannel,
 } from "../src/eda/exec.ts";
 import { edaTools } from "../src/eda/mcpTools.ts";
-import { BOARD_READ_JS_V2, DRC_JS, autoRouteJs } from "../src/eda/payloads.ts";
+import {
+  BOARD_OBSERVE_READER_ID,
+  BOARD_READ_JS_V2,
+  DOC_LIST_JS,
+  DOC_PROBE_JS,
+  DRC_JS,
+  NET_NAMES_JS,
+  autoRouteJs,
+} from "../src/eda/payloads.ts";
 import {
   boardDigestState,
+  stateSnapshotKey,
   docInfo,
   evalApi,
   readBoardState,
   routeNets,
   runDrc,
+  summarizeDrcReadback,
+  summarizeRouteLineReadback,
 } from "../src/eda/verbs.ts";
 
 // 用假通道与本地 bridge 服务测路由、闸口与回读；不依赖真实立创EDA。
@@ -65,7 +80,7 @@ function pcbRaw(over: Record<string, unknown> = {}): Record<string, unknown> {
       { id: "U9", x: 1.5, y: -2.25, rot: 90 },
     ],
     silks: [],
-    reader_id: "BOARD_READ_JS@v2",
+    reader_id: BOARD_OBSERVE_READER_ID,
     ...over,
   };
 }
@@ -104,6 +119,7 @@ function fakeBridge(
   const calls: Array<{ code: string; windowId?: string }> = [];
   return {
     calls,
+    resolveWindow: async () => "fixture-pcb",
     execute: async (code, options) => {
       calls.push({ code, windowId: options?.windowId });
       return await execute(code, options);
@@ -127,6 +143,25 @@ function failed(channel: "bridge" | "cdp", code: string, exitCode: number): Chan
   return new ChannelError(channel, code, `${channel} 不可用：${code}`, exitCode);
 }
 
+function unavailable(channel: "bridge" | "cdp", code: string): ChannelError {
+  return new ChannelError(channel, code, `${channel} 发现失败：${code}`, 2, {
+    unboundPreflight: true,
+  });
+}
+
+function bridgeWithoutEndpoint(): ReturnType<typeof fakeBridge> {
+  return fakeBridge(
+    async () => {
+      throw new Error("未发现实例时不得派发");
+    },
+    {
+      resolveWindow: async () => {
+        throw unavailable("bridge", "NO_BRIDGE");
+      },
+    },
+  );
+}
+
 function readyCheck(id: string): ChannelCheck {
   return { id, status: "ready", reason_code: "ok", detail: `${id} ok`, hint: "" };
 }
@@ -144,9 +179,7 @@ function missingCheck(id: string): ChannelCheck {
 // ─── 路由与换路 ───────────────────────────────────────────────────────
 
 test("读板路由：bridge 通道级失败后换 CDP，attempts 保留两跳", async () => {
-  const bridge = fakeBridge(async () => {
-    throw failed("bridge", "NO_BRIDGE", 2);
-  });
+  const bridge = bridgeWithoutEndpoint();
   const cdp = fakeCdp(async () => pcbRaw());
   const result = await readBoardState({ bridge, cdp });
   expect(result.channel).toBe("cdp");
@@ -154,7 +187,7 @@ test("读板路由：bridge 通道级失败后换 CDP，attempts 保留两跳", 
   expect(result.attempts[0]?.ok).toBe(false);
   expect(result.attempts[1]?.ok).toBe(true);
   expect(result.state.lines).toBe(10);
-  expect(result.state.comparable).toBe(true);
+  expect(result.state.comparable).toBe(false);
 });
 
 test("读板路由：bridge 成功就不碰 CDP", async () => {
@@ -190,11 +223,9 @@ test("非 PCB 文档拒绝：不把全 0 当读数，也不换路", async () => 
 });
 
 test("双通道都不可用：NO_CHANNEL，attempts 带每跳失败原因", async () => {
-  const bridge = fakeBridge(async () => {
-    throw failed("bridge", "NO_BRIDGE", 2);
-  });
+  const bridge = bridgeWithoutEndpoint();
   const cdp = fakeCdp(async () => {
-    throw failed("cdp", "CDP_NOT_FOUND", 2);
+    throw unavailable("cdp", "CDP_NOT_FOUND");
   });
   const error = (await readBoardState({ bridge, cdp }).catch(
     (caught: unknown) => caught,
@@ -205,12 +236,14 @@ test("双通道都不可用：NO_CHANNEL，attempts 带每跳失败原因", asyn
   expect(details.attempts.map((attempt) => attempt.channel)).toEqual(["bridge", "cdp"]);
 });
 
-test("超时是通道级故障，会继续换路；前置失败不会", async () => {
+test("已绑定的读取超时和业务前置失败都不换路", async () => {
   const bridge = fakeBridge(async () => {
     throw failed("bridge", "TIMEOUT", 5);
   });
   const cdp = fakeCdp(async () => pcbRaw());
-  expect((await readBoardState({ bridge, cdp })).channel).toBe("cdp");
+  await expect(readBoardState({ bridge, cdp })).rejects.toMatchObject({ code: "TIMEOUT" });
+  expect(bridge.calls).toHaveLength(1);
+  expect(cdp.calls).toHaveLength(0);
 
   const precheck = fakeBridge(async () => {
     throw new EdaVerbError("BOARD_NOT_PCB", "不是 PCB", { exitCode: 3 });
@@ -225,7 +258,7 @@ test("超时是通道级故障，会继续换路；前置失败不会", async ()
 
 test("doc_info 用合成路由：bridge 失败换 CDP", async () => {
   const bridge = fakeBridge(async () => {
-    throw failed("bridge", "NOT_CONNECTED", 2);
+    throw unavailable("bridge", "NOT_CONNECTED");
   });
   const cdp = fakeCdp(async () => ({ type: 3, uuid: "uuid-pcb" }));
   const result = await docInfo({ bridge, cdp });
@@ -243,6 +276,27 @@ test("doc_info：没有打开文档时返回 doc_type=null，不报协议错误"
   expect(result.uuid).toBeNull();
 });
 
+test("doc_info：缺身份和坏数据均不得冒充没有打开文档", async () => {
+  for (const [fixture, reasonCode] of [
+    [{ type: 3, note: "synthetic-doc-info-marker" }, "identity_incomplete"],
+    ["null", "malformed_result"],
+  ] as const) {
+    const bridge = fakeBridge(async () => fixture);
+    const cdp = fakeCdp(async () => {
+      throw new Error("must not use fallback after receipt");
+    });
+    const error = await docInfo({ bridge, cdp }).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({
+      code: "BAD_RESPONSE",
+      exitCode: 4,
+      details: { read: "document", reasonCode, retrySafe: false },
+    });
+    expect(JSON.stringify(error)).not.toContain("synthetic-doc-info-marker");
+    expect(bridge.calls).toHaveLength(1);
+    expect(cdp.calls).toHaveLength(0);
+  }
+});
+
 test("PCB 动词挑不到 PCB 窗口：前置失败，不换路", async () => {
   const bridge = fakeBridge(async () => pcbRaw(), {
     resolveWindow: async () => null,
@@ -256,19 +310,17 @@ test("PCB 动词挑不到 PCB 窗口：前置失败，不换路", async () => {
   expect(cdp.calls).toHaveLength(0);
 });
 
-test("run_drc：类别统计 + 去重叶 + 双探针回读", async () => {
+test("DRC 离线回读：类别统计 + 去重叶 + 双探针", () => {
   const leaves = [
     { cat: "Clearance", sub: "Track", obj1: "A", obj2: "B", x: 1.0, y: 2.0 },
     { cat: "Clearance", sub: "Track", obj1: "A", obj2: "B", x: 1.01, y: 2.0 },
     { cat: "Netlist Error", sub: "Unrouted", obj1: "U1", obj2: "U2", x: 5.0, y: 6.0 },
   ];
-  const bridge = fakeBridge(async () =>
-    drcRaw(leaves, [
-      { category: "Clearance", count: 1 },
-      { category: "Netlist Error", count: 1 },
-    ]),
-  );
-  const result = await runDrc({ bridge });
+  const fixture = drcRaw(leaves, [
+    { category: "Clearance", count: 1 },
+    { category: "Netlist Error", count: 1 },
+  ]);
+  const result = summarizeDrcReadback(fixture.leaves, fixture.categories);
   expect(result.total).toBe(3);
   expect(result.drc).toBe(2);
   expect(result.cats).toEqual(["Clearance:1", "Netlist Error:1"]);
@@ -278,16 +330,15 @@ test("run_drc：类别统计 + 去重叶 + 双探针回读", async () => {
   expect(result.readback.count_mismatch).toBe(false);
   expect(result.readback.probe_complete).toBe(true);
   expect(result.data_trustworthy).toBe(true);
-  expect(bridge.calls[0]?.code).toBe(DRC_JS);
 });
 
-test("run_drc：EDA 自报计数对不上时不可信，不报通过", async () => {
+test("DRC 离线回读：EDA 自报计数对不上时不可信", () => {
   const leaves = [
     { cat: "Clearance", sub: "Track", obj1: "A", obj2: "B", x: 1.0, y: 2.0 },
     { cat: "Clearance", sub: "Track", obj1: "A", obj2: "B", x: 1.0, y: 2.0 },
   ];
-  const bridge = fakeBridge(async () => drcRaw(leaves, [{ category: "Clearance", count: 3 }]));
-  const result = await runDrc({ bridge });
+  const fixture = drcRaw(leaves, [{ category: "Clearance", count: 3 }]);
+  const result = summarizeDrcReadback(fixture.leaves, fixture.categories);
   expect(result.readback.count_mismatch).toBe(true);
   expect(result.data_trustworthy).toBe(false);
 });
@@ -311,49 +362,74 @@ test("route_nets：没有 confirm 只报预演，调用不到通道", async () =
   expect(bridge.calls).toHaveLength(0);
 });
 
-test("route_nets：confirm 后执行，成败只认前后线数回读", async () => {
-  const bridge = fakeBridge(async () => ({ before: 10, after: 14, result: { ok: true } }));
-  const result = await routeNets({ bridge }, { nets: ["GND"], confirm: true });
-  expect(bridge.calls[0]?.code).toBe(autoRouteJs(["GND"]));
-  expect(result.ok).toBe(true);
-  expect(result.before).toBe(10);
-  expect(result.after).toBe(14);
-  expect(result.delta).toBe(4);
-  expect(result.readback_ok).toBe(true);
+test("route_nets：确认和模拟回读均不能让未受信通道派发", async () => {
+  for (const after of [10, 14]) {
+    const bridge = fakeBridge(async () => ({ before: 10, after, result: null }));
+    const cdp = fakeCdp(async () => ({ before: 10, after, result: null }));
+    await expect(
+      routeNets({ bridge, cdp }, { nets: ["GND"], confirm: true }),
+    ).rejects.toMatchObject({
+      code: "TRANSPORT_WRITE_RESTRICTED",
+      details: { execution: "not_started", retrySafe: false },
+    });
+    expect(bridge.calls).toHaveLength(0);
+    expect(cdp.calls).toHaveLength(0);
+  }
 });
 
-test("route_nets：线数没增加算失败并给出原因", async () => {
-  const bridge = fakeBridge(async () => ({ before: 10, after: 10, result: null }));
-  const result = await routeNets({ bridge }, { nets: ["GND"], confirm: true });
-  expect(result.ok).toBe(false);
-  expect(result.changed).toBe(false);
-  expect(result.warning).toContain("线数没有增加");
+test("离线线数回读区分计数增长、不变和缺失", () => {
+  expect(summarizeRouteLineReadback(10, 14)).toMatchObject({
+    ok: true,
+    before: 10,
+    after: 14,
+    delta: 4,
+    readback_ok: true,
+  });
+  expect(summarizeRouteLineReadback(10, 10)).toMatchObject({
+    ok: false,
+    changed: false,
+    warning: expect.stringContaining("线数没有增加"),
+  });
+  expect(summarizeRouteLineReadback(10, null)).toMatchObject({
+    ok: false,
+    readback_ok: false,
+    warning: expect.stringContaining("线数回读失败"),
+  });
 });
 
-test("eval_api：confirm 闸口与执行", async () => {
-  const bridge = fakeBridge(async () => "value-42");
-  const gated = (await evalApi({ bridge }, { code: "return 42;" }).catch(
-    (caught: unknown) => caught,
-  )) as EdaVerbError;
-  expect(gated.code).toBe("CONFIRM_REQUIRED");
+test("eval_api：确认不是任意执行授权，固定读取仍可用", async () => {
+  const document = { type: 3, uuid: "fixture-pcb" };
+  const bridge = fakeBridge(async () => document);
+  await expect(evalApi({ bridge }, { code: "return 42;" })).rejects.toMatchObject({
+    code: "CONFIRM_REQUIRED",
+  });
+  await expect(evalApi({ bridge }, { code: "return 42;", confirm: true })).rejects.toMatchObject({
+    code: "TRANSPORT_WRITE_RESTRICTED",
+    details: { execution: "not_started", retrySafe: false },
+  });
   expect(bridge.calls).toHaveLength(0);
-
-  const result = await evalApi({ bridge }, { code: "return 42;", confirm: true });
-  expect(result.channel).toBe("bridge");
-  expect(result.value).toBe("value-42");
+  await expect(evalApi({ bridge }, { code: DOC_PROBE_JS, confirm: true })).resolves.toMatchObject({
+    channel: "bridge",
+    value: document,
+  });
+  expect(bridge.calls).toHaveLength(1);
 });
 
-test("board_digest：同读数 pass，改位号 fail，跨 reader unjudgeable", async () => {
+test("board_digest：部分指纹可用，但无 DRC 不能给整板通过结论", async () => {
   const bridge = fakeBridge(async () => pcbRaw());
   const first = await boardDigestState({ bridge });
-  expect(first.digest.judge).toBe("judgeable");
-  expect(first.digest.snapshot_key).toHaveLength(16);
+  expect(first.digest.judge).toBe("unjudgeable");
+  expect(first.digest.details_hash).toHaveLength(16);
+  expect(first.digest.drc_leaf_hash).toBeNull();
 
-  const same = await boardDigestState(
-    { bridge },
-    { baseline: JSON.stringify({ snapshot_key: first.digest.snapshot_key }) },
-  );
-  expect(same.comparison?.verdict).toBe("pass");
+  const snapshotKey = first.digest.snapshot_key;
+  expect(snapshotKey).toMatch(/^[a-f0-9]{16}$/u);
+  const same = await boardDigestState({ bridge }, { baseline: snapshotKey });
+  expect(same.comparison).toMatchObject({
+    verdict: "unjudgeable",
+    comparable: false,
+    snapshot_key_before: snapshotKey,
+  });
 
   const renamed = fakeBridge(async () =>
     pcbRaw({
@@ -363,24 +439,56 @@ test("board_digest：同读数 pass，改位号 fail，跨 reader unjudgeable", 
       ],
     }),
   );
-  const changed = await boardDigestState({ bridge }, { baseline: JSON.stringify(first.digest) });
-  expect(changed.comparison?.verdict).toBe("pass");
-  const mismatched = await boardDigestState(
+  const changed = await boardDigestState(
     { bridge: renamed },
-    { baseline: JSON.stringify(first.digest) },
+    { baseline: JSON.stringify({ snapshot_key: snapshotKey }) },
   );
-  expect(mismatched.comparison?.verdict).toBe("fail");
+  expect(changed.digest.details_hash).not.toBe(first.digest.details_hash);
+  expect(changed.comparison).toMatchObject({ verdict: "unjudgeable", comparable: false });
 
   const cross = fakeBridge(async () => pcbRaw({ reader_id: "BOARD_READ_JS@v1" }));
-  const crossResult = await boardDigestState(
-    { bridge: cross },
-    { baseline: JSON.stringify(first.digest) },
-  );
-  expect(crossResult.digest.judge).toBe("unjudgeable");
-  expect(crossResult.comparison?.verdict).toBe("unjudgeable");
+  await expect(
+    boardDigestState({ bridge: cross }, { baseline: snapshotKey }),
+  ).rejects.toMatchObject({
+    code: "BAD_RESPONSE",
+  });
 });
 
 // ─── 环境自检四态 ─────────────────────────────────────────────────────
+
+test("connected legacy bridge is not ready for pinned reads", () => {
+  const endpoint = {
+    host: "127.0.0.1",
+    port: 49620,
+    health: {
+      service: BRIDGE_SERVICE_ID,
+      status: "ok" as const,
+      edaConnected: true,
+      edaWindowCount: 1,
+      activeWindowId: "synthetic-window",
+      pendingRequests: 0,
+      timestamp: 0,
+    },
+  };
+  expect(bridgeCheckFromEndpoint(endpoint, endpoint.host)).toMatchObject({
+    status: "partial",
+    reason_code: "bridge_read_protocol_unsupported",
+    windows: 1,
+  });
+  const compatible = {
+    ...endpoint,
+    health: {
+      ...endpoint.health,
+      serverInstanceId: "local-test",
+      documentWriteCapability: "restricted" as const,
+    },
+  };
+  expect(bridgeCheckFromEndpoint(compatible, endpoint.host)).toMatchObject({
+    status: "ready",
+    reason_code: "ok",
+    windows: 1,
+  });
+});
 
 test("channels：四态与退出码、checks 的 reason_code", async () => {
   const both = await checkEnvironment({
@@ -466,12 +574,22 @@ test("writeEvidence：result.json + evidence.md 含版本指纹与换路记录",
         ok: true,
         channel: "cdp",
         result: { lines: 10 },
-        attempts: [{ channel: "bridge", ok: false, detail: "NO_BRIDGE" }],
+        attempts: [
+          {
+            channel: "bridge",
+            ok: false,
+            detail: "NO_BRIDGE https://example.test/?token=fixture-evidence-credential",
+          },
+        ],
+        command: "lceda-connect eda board https://example.test/?token=fixture-evidence-credential",
         fingerprint: { reader_id: "BOARD_READ_JS@v2", channel: "cdp" },
       },
       { outDir: dir },
     );
-    const record = JSON.parse(fs.readFileSync(written.resultJson, "utf8")) as {
+    const json = fs.readFileSync(written.resultJson, "utf8");
+    expect(json).not.toContain("fixture-evidence-credential");
+    expect(json).toContain("token=<REDACTED>");
+    const record = JSON.parse(json) as {
       verb: string;
       version_fingerprint: { reader_id: string; tool: string };
       attempts: unknown[];
@@ -483,9 +601,82 @@ test("writeEvidence：result.json + evidence.md 含版本指纹与换路记录",
     const markdown = fs.readFileSync(written.evidenceMd, "utf8");
     expect(markdown).toContain("版本指纹");
     expect(markdown).toContain("换路记录");
+    expect(markdown).toContain("NO_BRIDGE");
+    expect(markdown).not.toContain("fixture-evidence-credential");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("EDA evidence writes only the projected read output and keeps the internal fingerprint", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lceda-eda-view-"));
+  const partial = "synthetic-fragment-without-context";
+  const url = "https://example.test/synthetic?view=pcb&token=fixture-board-private";
+  const raw = pcbRaw({
+    nets: ["GND", url],
+    settled: false,
+    settled_mismatch_keys: ["nets", partial],
+  });
+  const docs = {
+    documents: [
+      {
+        kind: "pcb",
+        name: url,
+        uuid: "fixture-doc",
+        project: null,
+        board: "Board A",
+        extra: partial,
+      },
+      { kind: "error", scope: "sch", message: partial },
+    ],
+  };
+  const bridge = fakeBridge(async (code) => {
+    if (code === DOC_LIST_JS) return docs;
+    if (code === NET_NAMES_JS)
+      return { available: true, count: 2, netNames: ["GND", url], note: partial };
+    return raw;
+  });
+  try {
+    const board = await readBoardState({ bridge }, { outDir: dir });
+    const digest = await boardDigestState({ bridge });
+    expect(board.state.nets).toEqual(["GND", url]);
+    expect(digest.digest.snapshot_key).toBe(stateSnapshotKey(board.state));
+    const list = await evalApi({ bridge }, { code: DOC_LIST_JS, confirm: true, outDir: dir });
+    expect(list.value).toMatchObject({
+      documents: [{ uuid: "fixture-doc" }, { kind: "error", scope: "sch" }],
+    });
+    const names = await evalApi({ bridge }, { code: NET_NAMES_JS, confirm: true, outDir: dir });
+    expect(names.value).toEqual({
+      available: true,
+      count: 2,
+      netNames: ["GND", "https://example.test/synthetic?view=pcb&token=<REDACTED>"],
+    });
+    for (const evidence of [board.evidence!, list.evidence!, names.evidence!]) {
+      for (const file of [evidence.resultJson, evidence.evidenceMd]) {
+        const text = fs.readFileSync(file, "utf8");
+        expect(text).not.toMatch(/fixture-board-private|synthetic-fragment-without-context/);
+        expect(text).toContain("view=pcb&token=<REDACTED>");
+      }
+    }
+    const stored = JSON.parse(fs.readFileSync(board.evidence!.resultJson, "utf8"));
+    expect(stored.result.state).toMatchObject({
+      nets: ["GND", "https://example.test/synthetic?view=pcb&token=<REDACTED>"],
+      details_hash: board.state.details_hash,
+      settled_mismatch_keys: ["nets"],
+    });
+  } finally {
+    const verified = fs.realpathSync(dir);
+    expect(path.dirname(verified)).toBe(fs.realpathSync(os.tmpdir()));
+    expect(path.basename(verified)).toMatch(/^lceda-eda-view-/u);
+    fs.rmSync(verified, { recursive: true, force: true });
+  }
+});
+
+test("malformed EDA board response reports a type, not a raw preview", async () => {
+  const bridge = fakeBridge(async () => "diagnostic fragment supplied by fixture");
+  const error = await readBoardState({ bridge }).catch((reason: unknown) => reason);
+  expect(error).toMatchObject({ code: "BAD_RESPONSE", details: { receivedType: "string" } });
+  expect(JSON.stringify(error)).not.toContain("diagnostic fragment");
 });
 
 // ─── 真实内置 bridge 服务 ─────────────────────────────────────────────
@@ -527,26 +718,19 @@ async function connectEditor(port: number, windowId: string): Promise<FakeEditor
 test("DefaultBridgeChannel：真实 HTTP + WS 往返，PCB 动词先探测窗口", async () => {
   const server = await startBridgeServer({ port: 0, logger: () => {} });
   const editor = await connectEditor(server.port, "win-test");
+  const frames: string[] = [];
   editor.onExecute = (message) => {
     const code = String(message.code);
-    if (code.includes("BOARD_READ_JS@v2")) {
-      return { type: "result", id: message.id, result: pcbRaw(), timestamp: 1 };
+    frames.push(code);
+    if (code.includes(BOARD_OBSERVE_READER_ID)) {
+      // Echo the synthetic document guard in the result; never evaluate code from the frame.
+      const guard = code.match(/const guard = "([\da-f-]+)"/u)?.[1];
+      return { type: "result", id: message.id, result: { guard, result: pcbRaw() }, timestamp: 1 };
     }
-    if (code.includes("pcb_Drc.check")) {
-      return {
-        type: "result",
-        id: message.id,
-        result: drcRaw(
-          [{ cat: "Clearance", sub: "Track", obj1: "A", obj2: "B", x: 1.0, y: 2.0 }],
-          [{ category: "Clearance", count: 1 }],
-        ),
-        timestamp: 1,
-      };
-    }
-    if (code.includes("getCurrentDocumentInfo")) {
+    if (code === DOC_PROBE_JS) {
       return { type: "result", id: message.id, result: { type: 3, uuid: "uuid-1" }, timestamp: 1 };
     }
-    return { type: "result", id: message.id, result: { ok: true }, timestamp: 1 };
+    return null;
   };
   try {
     await waitFor(async () => {
@@ -561,20 +745,64 @@ test("DefaultBridgeChannel：真实 HTTP + WS 往返，PCB 动词先探测窗口
     expect(result.state.lines).toBe(10);
     expect(result.state.nets).toEqual(["GND", "VCC"]);
 
-    const drc = await runDrc({ bridge: channel });
-    expect(drc.total).toBe(1);
+    expect(result.state.drc_leaf_count).toBeNull();
+    expect(frames).toHaveLength(2);
+    await expect(runDrc({ bridge: channel })).rejects.toMatchObject({
+      code: "TRANSPORT_WRITE_RESTRICTED",
+    });
+    expect(frames).toHaveLength(2);
+
+    const url = "https://example.test/?view=pcb&token=fixture-eda-public-test";
+    editor.onExecute = ({ id, code }) => {
+      if (code === DOC_PROBE_JS) return { type: "result", id, result: { type: 3, uuid: "uuid-1" } };
+      const guard = String(code).match(/const guard = "([\da-f-]+)"/u)?.[1];
+      return { type: "result", id, result: { guard, result: pcbRaw({ nets: ["GND", url] }) } };
+    };
+    const env = {
+      LCEDA_BRIDGE_PORT_FIRST: String(server.port),
+      LCEDA_BRIDGE_PORT_LAST: String(server.port),
+    };
+    const cli = createMemoryIo();
+    expect(await runEdaCommand(["board", "--json"], cli, env)).toBe(0);
+    const cliText = cli.lines.join("\n");
+    const mcp = await invokeTool(
+      edaTools.find(({ name }) => name === "eda_read_board")!,
+      {},
+      { cfg: loadConfig(env), env },
+    );
+    expect(mcp.isError).toBeFalsy();
+    for (const text of [cliText, mcp.content[0]?.text ?? ""]) {
+      expect(text).not.toContain("fixture-eda-public-test");
+      expect(JSON.parse(text)).toMatchObject({
+        state: {
+          nets: ["GND", "https://example.test/?view=pcb&token=<REDACTED>"],
+          details_hash: result.state.details_hash,
+        },
+      });
+    }
   } finally {
     editor.close();
     await server.close();
   }
 });
 
-test("真实 bridge 不在时换 CDP：NO_BRIDGE 属于通道级故障", async () => {
-  const channel = new DefaultBridgeChannel({ portFirst: 1, portLast: 1 });
-  const cdp = fakeCdp(async () => pcbRaw());
-  const result = await readBoardState({ bridge: channel, cdp });
-  expect(result.channel).toBe("cdp");
-  expect(result.attempts[0]?.detail).toContain("NO_BRIDGE");
+test("Bridge 明确连接拒绝时可将未绑定板面读路由到 CDP", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+    new TypeError("fixture connection refusal", {
+      cause: Object.assign(new Error("fixture"), { code: "ECONNREFUSED" }),
+    }),
+  );
+  try {
+    const channel = new DefaultBridgeChannel({ portFirst: 49620, portLast: 49620 });
+    const cdp = fakeCdp(async () => pcbRaw());
+    const result = await readBoardState({ bridge: channel, cdp });
+    expect(result.channel).toBe("cdp");
+    expect(result.attempts[0]?.detail).toContain("NO_BRIDGE");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(cdp.calls).toHaveLength(1);
+  } finally {
+    fetch.mockRestore();
+  }
 });
 
 // ─── MCP 工具与 CLI ──────────────────────────────────────────────────
@@ -592,18 +820,19 @@ test("MCP：8 个工具名与中文描述里的硬约束", () => {
   ]);
   const read = edaTools.find((tool) => tool.name === "eda_read_board");
   expect(read?.description).toContain("回读");
-  expect(read?.description).toContain("假的全 0");
-  expect(read?.description).toContain("PCB");
+  expect(read?.description).toContain("非 PCB 文档直接拒绝");
+  expect(read?.description).toContain("不代表 0 项错误");
   const route = edaTools.find((tool) => tool.name === "eda_route_nets");
-  expect(route?.description).toContain("影响");
-  expect(route?.description).toContain("回滚");
-  expect(route?.description).toContain("线数");
+  expect(route?.description).toContain("预览");
+  expect(route?.description).toContain("confirm: true 也不能启用自动布线");
   const evalTool = edaTools.find((tool) => tool.name === "eda_eval_api");
-  expect(evalTool?.description).toContain("confirm: true");
-  expect(evalTool?.description).toContain("回滚");
+  expect(evalTool?.description).toContain("固定读取");
+  expect(evalTool?.description).toContain("confirm 不会放开任意 JS");
+  const drc = edaTools.find((tool) => tool.name === "eda_run_drc");
+  expect(drc?.description).toContain("当前无法运行 PCB DRC");
 });
 
-test("MCP：写工具没有 confirm 时抛 CONFIRM_REQUIRED，且不碰通道", async () => {
+test("MCP：布线只预览影响，任意代码不因确认而开放", async () => {
   const env = { ...process.env };
   const ctx = { cfg: loadConfig(env), env };
   const routeTool = edaTools.find((tool) => tool.name === "eda_route_nets");
@@ -618,11 +847,11 @@ test("MCP：写工具没有 confirm 时抛 CONFIRM_REQUIRED，且不碰通道", 
   expect(routeDetails.preview.object.nets).toEqual(["GND"]);
 
   const evalTool = edaTools.find((tool) => tool.name === "eda_eval_api");
-  const evalError = (await evalTool
-    ?.run({ code: "return 1;" }, ctx)
-    .catch((caught: unknown) => caught)) as ToolError;
-  expect(evalError).toBeInstanceOf(ToolError);
-  expect(evalError.code).toBe("CONFIRM_REQUIRED");
+  for (const confirm of [undefined, true]) {
+    await expect(evalTool?.run({ code: "return 1;", confirm }, ctx)).rejects.toMatchObject({
+      code: "TRANSPORT_WRITE_RESTRICTED",
+    });
+  }
 });
 
 test("MCP registry 可注册 edaTools 且能调用只读工具", async () => {
@@ -659,8 +888,11 @@ test("CLI：route 无 --confirm 只打印计划，exit 0 且不探测端口", as
 
 test("CLI：eval 无 --confirm 只打印计划；缺 --code 返回用法错误", async () => {
   const io = createMemoryIo();
-  expect(await runEdaCommand(["eval", "--code", "return 1;"], io, { ...process.env })).toBe(0);
+  const code = 'return "fixture-unpublished-source";';
+  expect(await runEdaCommand(["eval", "--code", code], io, { ...process.env })).toBe(0);
   expect(io.lines.join("\n")).toContain("没有执行任何代码");
+  expect(io.lines.join("\n")).not.toContain("fixture-unpublished-source");
+  expect(io.lines.join("\n")).toContain("--confirm 不会启用该表达式");
 
   const missing = createMemoryIo();
   expect(await runEdaCommand(["eval"], missing, { ...process.env })).toBe(1);

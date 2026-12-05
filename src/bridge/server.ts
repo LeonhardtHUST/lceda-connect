@@ -26,6 +26,16 @@ import {
   BRIDGE_RUNTIME_ENV,
   BRIDGE_SELECT_WINDOW_PATH,
   BRIDGE_SERVICE_ID,
+  BRIDGE_STATUS_PATH,
+  MAX_OPERATION_BUDGET_MS,
+  OPERATION_DETAIL_TTL_MS,
+  OPERATION_ID_RE,
+  WRITE_RESTRICTION,
+  argsHash,
+  isBridgeReference,
+  isFixedEditorRead,
+  type OperationRecord,
+  type TransportTargetRef,
   BRIDGE_TOKEN_ENV,
   BRIDGE_TOKEN_FILE_PREFIX,
   BRIDGE_TOKEN_FILE_SUFFIX,
@@ -33,6 +43,7 @@ import {
   BRIDGE_WINDOWS_PATH,
   asBridgeMessage,
   rawDataText,
+  sameTransportTarget,
   type BridgeClientType,
   type BridgeExecuteResponse,
   type BridgeHealthResponse,
@@ -70,15 +81,20 @@ export interface BridgeServerOptions {
   allowRemote?: boolean;
 }
 
-interface PendingRequest {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
-  windowId: string;
+interface BridgeReadEntry {
+  operation: OperationRecord & { target: TransportTargetRef };
+  // Socket identity is retained only while a receipt could still arrive.
+  socket?: WebSocket;
+  documentGuard?: string;
+  stopWaiting?: (response: BridgeExecuteResponse) => void;
+  // Local wait expiry starts detail retention, not execution settlement.
+  detailExpiresAt?: number;
+  receipt?: { result?: unknown; error?: string };
+  receiptBytes?: number;
 }
 
-/** 没有任何可用的编辑器窗口 / 目标窗口已断开。HTTP 层要把它映射成 503。 */
-class EdaNotConnectedError extends Error {}
+const MAX_READ_RECORDS = 10_000;
+const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 
 function defaultLogger(line: string): void {
   process.stderr.write(`${line}\n`);
@@ -290,7 +306,17 @@ export async function startBridgeServer(
   const allowlist = configuredOrigins();
 
   const edaClients = new Map<string, WebSocket>();
-  const pendingRequests = new Map<string, PendingRequest>();
+  const serverInstanceId = randomUUID();
+  const windowEpochs = new Map<string, string>();
+  const records = new Map<
+    string,
+    BridgeReadEntry | Pick<OperationRecord, "normalizedArgsHash" | "target">
+  >();
+  // Only active local HTTP waits count against BRIDGE_MAX_PENDING_REQUESTS.
+  // Post-wait correlation lives in records (bounded by MAX_READ_RECORDS), not here.
+  const pendingRequests = new Set<string>();
+  let archiveBytes = 0;
+  let closed = false;
   let activeEdaWindowId: string | null = null;
   let actualPort = 0;
   let token = "";
@@ -304,78 +330,226 @@ export async function startBridgeServer(
     }
   }
 
-  function sendToEda(windowId: string, msg: unknown): void {
-    const client = edaClients.get(windowId);
-    if (!client)
-      throw new EdaNotConnectedError(`EDA window "${windowId}" not found in connected clients`);
-    if (client.readyState !== 1) {
-      throw new EdaNotConnectedError(
-        `EDA window "${windowId}" is not in connected state (readyState: ${client.readyState})`,
-      );
-    }
-    try {
-      client.send(JSON.stringify(msg));
-    } catch (error) {
-      throw new Error(`Failed to send to EDA window "${windowId}": ${errorMessage(error)}`);
+  function readRefusal(errorCode: string, error: string): BridgeExecuteResponse {
+    return { success: false, errorCode, error, dispatch: "not_started" };
+  }
+
+  function compactExpiredRead(id: string, entry: BridgeReadEntry, now: number): boolean {
+    if (entry.detailExpiresAt === undefined || now < entry.detailExpiresAt) return false;
+    archiveBytes -= entry.receiptBytes ?? 0;
+    // Keep the binding for the lifetime of this instance, even without recoverable details.
+    records.set(id, {
+      normalizedArgsHash: entry.operation.normalizedArgsHash,
+      target: entry.operation.target,
+    });
+    return true;
+  }
+
+  function compact(now: number): void {
+    for (const [id, entry] of records) {
+      if ("operation" in entry) compactExpiredRead(id, entry, now);
     }
   }
 
-  function executeOnEda(code: string, windowId?: string): Promise<unknown> {
-    if (Buffer.byteLength(code, "utf8") > BRIDGE_MAX_CODE_BYTES) {
-      return Promise.reject(new Error("BRIDGE_CODE_TOO_LARGE: code exceeds 1 MiB limit"));
+  function clearReadCorrelation(entry: BridgeReadEntry): void {
+    entry.socket = undefined;
+    entry.documentGuard = undefined;
+  }
+
+  function finishUnknownWait(entry: BridgeReadEntry, code: string): void {
+    if (!entry.stopWaiting) return;
+    const operation = entry.operation;
+    operation.execution = "unknown";
+    operation.errorCode = code;
+    entry.detailExpiresAt = Date.now() + OPERATION_DETAIL_TTL_MS;
+    entry.stopWaiting({
+      success: false,
+      errorCode: code,
+      error: "Read completion not established; query the original operation.",
+      windowId: operation.target.transportTargetId,
+      operation: { ...operation },
+    });
+  }
+
+  function detachRead(entry: BridgeReadEntry, reason: string): void {
+    clearReadCorrelation(entry);
+    entry.operation.recovery = ["status"];
+    finishUnknownWait(entry, reason);
+  }
+
+  async function executeOnEda(
+    input: Record<string, unknown>,
+    receivedAt: number,
+    waitSignal: AbortSignal,
+  ): Promise<BridgeExecuteResponse> {
+    const code = input.code;
+    if (typeof code !== "string" || !isFixedEditorRead(code)) {
+      return readRefusal("TRANSPORT_WRITE_RESTRICTED", WRITE_RESTRICTION);
     }
-    return new Promise<unknown>((resolve, reject) => {
-      const targetWindowId = windowId || activeEdaWindowId;
-      if (!targetWindowId) {
-        reject(
-          new EdaNotConnectedError("No EDA window connected. Please connect an EDA window first."),
-        );
-        return;
-      }
-      const client = edaClients.get(targetWindowId);
-      if (!client || client.readyState !== 1) {
-        reject(
-          new EdaNotConnectedError(
-            `EDA window "${targetWindowId}" is no longer connected. Please select another window.`,
-          ),
-        );
-        return;
-      }
+    const id = input.operationId === undefined ? randomUUID() : input.operationId;
+    if (typeof id !== "string" || !OPERATION_ID_RE.test(id))
+      return readRefusal("OPERATION_ID_INVALID", "Invalid operationId");
+    if (input.serverInstanceId !== undefined && input.serverInstanceId !== serverInstanceId) {
+      return readRefusal("TARGET_CHANGED", "Bridge server instance changed before dispatch");
+    }
+    if (input.windowId !== undefined && !isBridgeReference(input.windowId, 256)) {
+      return readRefusal("TARGET_INVALID", "Invalid windowId");
+    }
+    const connected = [...edaClients].filter(([, socket]) => socket.readyState === 1);
+    const candidates = connected.filter(
+      ([id]) => input.windowId === undefined || id === input.windowId,
+    );
+    if (!candidates.length) return readRefusal("NOT_CONNECTED", "No matching connected EDA window");
+    if (candidates.length !== 1) {
+      return {
+        ...readRefusal("TARGET_AMBIGUOUS", "Select one explicit window"),
+        candidates: candidates.map(([id]) => id),
+      };
+    }
+    const [windowId, socket] = candidates[0];
+    const sessionEpoch = windowEpochs.get(windowId)!;
+    if (input.sessionEpoch !== undefined && input.sessionEpoch !== sessionEpoch) {
+      return readRefusal("TARGET_CHANGED", "Window session changed before dispatch");
+    }
+    const supplied = input.remainingMs ?? requestTimeoutMs;
+    if (
+      typeof supplied !== "number" ||
+      !Number.isInteger(supplied) ||
+      supplied <= 0 ||
+      supplied > MAX_OPERATION_BUDGET_MS
+    ) {
+      return readRefusal("DEADLINE_INVALID", "Invalid remaining dispatch budget");
+    }
+    const remaining = Math.floor(supplied - (performance.now() - receivedAt));
+    if (remaining <= 0 || waitSignal.aborted || closed)
+      return readRefusal("NOT_STARTED", "Budget expired or caller left before dispatch");
 
-      if (pendingRequests.size >= BRIDGE_MAX_PENDING_REQUESTS) {
-        reject(new Error("BRIDGE_PENDING_LIMIT: too many pending requests"));
-        return;
+    const documentUuid = input.documentUuid;
+    const documentType = input.documentType;
+    if (
+      (documentUuid !== undefined || documentType !== undefined) &&
+      (!isBridgeReference(documentUuid, 128) ||
+        typeof documentType !== "number" ||
+        !Number.isInteger(documentType))
+    ) {
+      return readRefusal("TARGET_INVALID", "Document-bound reads require UUID and type");
+    }
+    const target: TransportTargetRef = {
+      channel: "bridge",
+      serverInstanceId,
+      sessionEpoch,
+      transportTargetId: windowId,
+      documentUuid: documentUuid as string | undefined,
+      documentType: documentType as number | undefined,
+    };
+    const normalizedArgsHash = argsHash(code);
+    compact(Date.now());
+    const prior = records.get(id);
+    if (prior) {
+      const binding = "operation" in prior ? prior.operation : prior;
+      if (
+        !binding.target ||
+        !sameTransportTarget(binding.target, target) ||
+        binding.target.documentUuid !== target.documentUuid ||
+        binding.target.documentType !== target.documentType ||
+        binding.normalizedArgsHash !== normalizedArgsHash
+      ) {
+        return readRefusal(
+          "OPERATION_BINDING_CONFLICT",
+          "Operation ID is bound to a different request",
+        );
       }
-      const id = randomUUID();
-      const timer = setTimeout(() => {
+      return readRefusal(
+        "operation" in prior ? "OPERATION_ALREADY_RECORDED" : "OPERATION_EXPIRED",
+        "Query the original operation; no redispatch",
+      );
+    }
+    if (pendingRequests.size >= BRIDGE_MAX_PENDING_REQUESTS) {
+      return readRefusal("BRIDGE_PENDING_LIMIT", "Active read wait capacity reached; no dispatch");
+    }
+    if (records.size >= MAX_READ_RECORDS) {
+      return readRefusal("BRIDGE_PENDING_LIMIT", "Read binding capacity reached; no dispatch");
+    }
+    const operation: BridgeReadEntry["operation"] = {
+      operationId: id,
+      operationKind: "fixed_editor_read",
+      normalizedArgsHash,
+      target,
+      deadlineAt: Date.now() + remaining,
+      execution: "running",
+      retrySafe: false,
+      recovery: ["status", "wait"],
+    };
+    const documentGuard = documentUuid !== undefined ? randomUUID() : undefined;
+    const entry: BridgeReadEntry = { operation, socket, documentGuard };
+    const dispatchCode = documentGuard
+      ? String.raw`
+const guard = ${JSON.stringify(documentGuard)};
+const identify = async () => {
+  try {
+    const d = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+    if (d === null) return "changed";
+    if (typeof d !== "object" || !d || Array.isArray(d) ||
+        !Object.hasOwn(d, "uuid") || !Object.hasOwn(d, "documentType")) return "unavailable";
+    const { uuid, documentType } = d;
+    // Use the same identity bounds as document-bound read dispatch.
+    if (typeof uuid !== "string" || uuid.length > 128 || uuid.trim() === "" ||
+        /[\x00-\x1f\x7f\u2028\u2029]/u.test(uuid) || !Number.isInteger(documentType)) {
+      return "unavailable";
+    }
+    return uuid === ${JSON.stringify(documentUuid)} && documentType === ${JSON.stringify(documentType)}
+      ? "match" : "changed";
+  } catch {
+    return "unavailable";
+  }
+};
+const before = await identify();
+if (before !== "match") return { guard, [before]: true };
+const result = await (async () => { ${code} })();
+const after = await identify();
+return after === "match" ? { guard, result } : { guard, [after]: true };`
+      : code;
+    return await new Promise<BridgeExecuteResponse>((resolve) => {
+      const timeout = setTimeout(
+        () => finishUnknownWait(entry, "WAIT_DEADLINE_EXCEEDED"),
+        remaining,
+      );
+      const abandon = (): void => finishUnknownWait(entry, "WAIT_CANCELLED");
+      entry.stopWaiting = (reply) => {
+        clearTimeout(timeout);
+        waitSignal.removeEventListener("abort", abandon);
+        entry.stopWaiting = undefined;
         pendingRequests.delete(id);
-        reject(new Error(`Request ${id} timed out after ${requestTimeoutMs}ms`));
-      }, requestTimeoutMs);
-
-      pendingRequests.set(id, {
-        resolve,
-        reject,
-        timer,
-        windowId: targetWindowId,
-      });
-
+        resolve(reply);
+      };
+      waitSignal.addEventListener("abort", abandon, { once: true });
+      records.set(id, entry);
+      pendingRequests.add(id);
       try {
-        sendToEda(targetWindowId, {
-          type: "execute",
-          id,
-          code,
-          windowId: targetWindowId,
-          timestamp: Date.now(),
-        });
-      } catch (error) {
-        clearTimeout(timer);
-        pendingRequests.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        socket.send(
+          JSON.stringify({
+            type: "execute",
+            id,
+            code: dispatchCode,
+            windowId,
+            timestamp: Date.now(),
+          }),
+          (error) => {
+            if (error && entry.socket) finishUnknownWait(entry, "SEND_UNCERTAIN");
+          },
+        );
+      } catch {
+        finishUnknownWait(entry, "SEND_UNCERTAIN");
       }
     });
   }
 
-  function handleEdaMessage(message: Record<string, unknown>, windowId: string): void {
+  function handleEdaMessage(
+    message: Record<string, unknown>,
+    windowId: string,
+    socket: WebSocket,
+  ): void {
+    if (closed || edaClients.get(windowId) !== socket) return;
     if (message.type === "ping") {
       logger(`[WS] Ping received from ${windowId}, sending pong`);
       const client = edaClients.get(windowId);
@@ -398,16 +572,74 @@ export async function startBridgeServer(
 
     if (message.type === "result" || message.type === "error") {
       const id = typeof message.id === "string" ? message.id : "";
-      const pending = pendingRequests.get(id);
-      if (!pending) return;
-      clearTimeout(pending.timer);
-      pendingRequests.delete(id);
-      if (message.type === "result") {
-        pending.resolve(message.result);
-      } else {
-        const text = typeof message.error === "string" ? message.error : "Unknown EDA error";
-        pending.reject(new Error(text));
+      const entry = records.get(id);
+      if (
+        !entry ||
+        !("operation" in entry) ||
+        entry.socket !== socket ||
+        entry.operation.target.transportTargetId !== windowId ||
+        entry.operation.target.sessionEpoch !== windowEpochs.get(windowId)
+      )
+        return;
+      const now = Date.now();
+      if (compactExpiredRead(id, entry, now)) return;
+      if (message.type === "error") {
+        if (typeof message.error !== "string" || Object.hasOwn(message, "result")) return;
+      } else if (
+        !Object.hasOwn(message, "result") ||
+        Object.hasOwn(message, "error") ||
+        Object.hasOwn(message, "errorCode")
+      ) {
+        return;
       }
+      let result = message.result;
+      let changed = false;
+      const guard = entry.documentGuard;
+      if (guard && message.type === "result") {
+        if (result === null || typeof result !== "object" || Array.isArray(result)) return;
+        const wrapped = result as Record<string, unknown>;
+        // Require the correlation key and exactly one of the three emitted branches.
+        if (
+          !Object.hasOwn(wrapped, "guard") ||
+          wrapped.guard !== guard ||
+          Object.keys(wrapped).length !== 2
+        )
+          return;
+        if (Object.hasOwn(wrapped, "unavailable") && wrapped.unavailable === true) {
+          // An unavailable identity is not a settled receipt. If the local wait
+          // already ended, detachRead preserves that wait's recorded error.
+          detachRead(entry, "DOCUMENT_IDENTITY_UNVERIFIED");
+          return;
+        }
+        if (Object.hasOwn(wrapped, "changed") && wrapped.changed === true) {
+          changed = true;
+        } else if (Object.hasOwn(wrapped, "result")) {
+          result = wrapped.result;
+        } else {
+          return;
+        }
+      }
+      const success = message.type === "result" && !changed;
+      const receipt = success
+        ? { result }
+        : { error: changed ? "Document changed during read" : (message.error as string) };
+      const bytes = Buffer.byteLength(JSON.stringify(receipt), "utf8");
+      // Payload storage is best-effort; an associated receipt still settles the record.
+      if (archiveBytes + bytes <= MAX_ARCHIVE_BYTES) {
+        entry.receipt = receipt;
+        entry.receiptBytes = bytes;
+        archiveBytes += bytes;
+      }
+      clearReadCorrelation(entry);
+      entry.detailExpiresAt = now + OPERATION_DETAIL_TTL_MS;
+      Object.assign(entry.operation, {
+        execution: success ? "completed" : "failed",
+        settledAt: now,
+        receiptTrust: "legacy_socket",
+        recovery: undefined,
+        errorCode: success ? undefined : changed ? "TARGET_CHANGED" : "EDITOR_READ_FAILED",
+      });
+      entry.stopWaiting?.({ success, windowId, ...receipt, operation: { ...entry.operation } });
       return;
     }
 
@@ -418,23 +650,28 @@ export async function startBridgeServer(
     const previous = edaClients.get(windowId);
     if (previous && previous !== client) {
       logger(`[WS] EDA window ${windowId} replaced by a new connection`);
+      dropEdaWindow(windowId, previous, "TARGET_CHANGED");
     }
+    if (previous !== client) windowEpochs.set(windowId, randomUUID());
     edaClients.set(windowId, client);
     if (edaClients.size === 1 || !activeEdaWindowId) activeEdaWindowId = windowId;
     logger(`[WS] EDA window registered: ${windowId}, total: ${edaClients.size}`);
   }
 
-  function dropEdaWindow(windowId: string, client?: WebSocket): void {
-    if (client && edaClients.get(windowId) !== client) return;
+  function dropEdaWindow(
+    windowId: string,
+    client: WebSocket,
+    reason = "WINDOW_DISCONNECTED",
+  ): void {
+    if (edaClients.get(windowId) !== client) return;
     edaClients.delete(windowId);
+    windowEpochs.delete(windowId);
     if (activeEdaWindowId === windowId) {
       activeEdaWindowId = edaClients.keys().next().value ?? null;
     }
-    for (const [id, pending] of pendingRequests) {
-      if (pending.windowId !== windowId) continue;
-      clearTimeout(pending.timer);
-      pending.reject(new Error(`EDA window "${windowId}" disconnected`));
-      pendingRequests.delete(id);
+    compact(Date.now());
+    for (const entry of records.values()) {
+      if ("operation" in entry && entry.socket === client) detachRead(entry, reason);
     }
   }
 
@@ -464,6 +701,8 @@ export async function startBridgeServer(
         edaWindowCount: edaClients.size,
         activeWindowId: activeEdaWindowId,
         pendingRequests: pendingRequests.size,
+        serverInstanceId,
+        documentWriteCapability: "restricted",
         timestamp: Date.now(),
       };
       replyJson(res, 200, health);
@@ -489,9 +728,11 @@ export async function startBridgeServer(
           windowId,
           connected: client.readyState === 1,
           active: windowId === activeEdaWindowId,
+          sessionEpoch: windowEpochs.get(windowId),
         })),
         activeWindowId: activeEdaWindowId,
         count: edaClients.size,
+        serverInstanceId,
       };
       replyJson(res, 200, windows);
       return;
@@ -522,7 +763,34 @@ export async function startBridgeServer(
       return;
     }
 
+    if (req.method === "GET" && req.url?.startsWith(`${BRIDGE_STATUS_PATH}/`)) {
+      // Do not publish receipts in compatibility auth-off mode without the actual token.
+      if (!tokenMatches(providedToken, token)) return unauthorized(res);
+      const url = new URL(req.url, "http://localhost");
+      const id = url.pathname.slice(BRIDGE_STATUS_PATH.length + 1);
+      if (closed || url.searchParams.get("serverInstanceId") !== serverInstanceId) {
+        return replyJson(res, 409, { errorCode: "OPERATION_STATUS_UNAVAILABLE" });
+      }
+      compact(Date.now());
+      const entry = records.get(id);
+      if (!entry || !("operation" in entry))
+        return replyJson(res, 404, {
+          errorCode: entry ? "OPERATION_EXPIRED" : "OPERATION_NOT_FOUND",
+        });
+      return replyJson(res, 200, {
+        operation: entry.operation,
+        receipt: entry.receipt,
+        receiptAvailability:
+          entry.receipt !== undefined
+            ? "stored"
+            : entry.operation.settledAt === undefined
+              ? "not_settled"
+              : "not_stored",
+      });
+    }
+
     if (req.method === "POST" && req.url === BRIDGE_EXECUTE_PATH) {
+      const receivedAt = performance.now();
       let payload: unknown;
       try {
         payload = JSON.parse(await readBody(req));
@@ -537,7 +805,6 @@ export async function startBridgeServer(
       const record =
         typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
       const code = record.code;
-      const windowId = typeof record.windowId === "string" ? record.windowId : undefined;
       if (typeof code !== "string" || code === "") {
         replyJson(res, 400, { error: 'Missing "code" field (string)' });
         return;
@@ -546,24 +813,16 @@ export async function startBridgeServer(
         replyJson(res, 413, { error: "BRIDGE_CODE_TOO_LARGE: code exceeds 1 MiB limit" });
         return;
       }
+      const waiting = new AbortController();
+      const stop = (): void => waiting.abort();
+      res.once("close", stop);
       try {
-        const result = await executeOnEda(code, windowId);
-        const body: BridgeExecuteResponse = {
-          success: true,
-          result,
-          windowId: windowId || activeEdaWindowId || undefined,
-        };
-        replyJson(res, 200, body);
-      } catch (error) {
-        const message = errorMessage(error);
-        const status =
-          error instanceof EdaNotConnectedError ||
-          message.includes("not connected") ||
-          message.startsWith("BRIDGE_PENDING_LIMIT:")
-            ? 503
-            : 500;
-        const body: BridgeExecuteResponse = { success: false, error: message };
-        replyJson(res, status, body);
+        if (res.destroyed || req.aborted) waiting.abort();
+        const body = await executeOnEda(record, receivedAt, waiting.signal);
+        if (!res.destroyed)
+          replyJson(res, body.success ? 200 : body.errorCode === "NOT_CONNECTED" ? 503 : 409, body);
+      } finally {
+        res.off("close", stop);
       }
       return;
     }
@@ -624,16 +883,14 @@ export async function startBridgeServer(
         try {
           const message = asBridgeMessage(JSON.parse(rawDataText(raw)));
           if (!message) return;
-          if (
-            message.type === "register" &&
-            typeof message.windowId === "string" &&
-            message.windowId
-          ) {
+          if (message.type === "register" && isBridgeReference(message.windowId, 256)) {
+            if (registeredWindowId && registeredWindowId !== message.windowId) return;
+            if (registeredWindowId && edaClients.get(registeredWindowId) !== ws) return;
             registeredWindowId = message.windowId;
             registerEdaWindow(message.windowId, ws);
             return;
           }
-          handleEdaMessage(message, registeredWindowId ?? "unregistered");
+          if (registeredWindowId) handleEdaMessage(message, registeredWindowId, ws);
         } catch (error) {
           logger(`[WS] Failed to parse EDA message: ${errorMessage(error)}`);
         }
@@ -653,46 +910,25 @@ export async function startBridgeServer(
     }
 
     ws.on("message", (raw) => {
-      void (async (): Promise<void> => {
-        try {
-          const message = asBridgeMessage(JSON.parse(rawDataText(raw)));
-          if (!message) return;
-          if (message.type === "execute") {
-            const code = typeof message.code === "string" ? message.code : "";
-            const windowId = typeof message.windowId === "string" ? message.windowId : undefined;
-            if (Buffer.byteLength(code, "utf8") > BRIDGE_MAX_CODE_BYTES) {
-              ws.send(
-                JSON.stringify({
-                  type: "error",
-                  id: message.id,
-                  error: "BRIDGE_CODE_TOO_LARGE: code exceeds 1 MiB limit",
-                  timestamp: Date.now(),
-                }),
-              );
-              return;
-            }
-            try {
-              const result = await executeOnEda(code, windowId);
-              ws.send(
-                JSON.stringify({ type: "result", id: message.id, result, timestamp: Date.now() }),
-              );
-            } catch (error) {
-              ws.send(
-                JSON.stringify({
-                  type: "error",
-                  id: message.id,
-                  error: errorMessage(error),
-                  timestamp: Date.now(),
-                }),
-              );
-            }
-          } else if (message.type === "ping") {
-            ws.send(JSON.stringify({ type: "pong", id: message.id, timestamp: Date.now() }));
-          }
-        } catch (error) {
-          logger(`[WS] Failed to parse agent message: ${errorMessage(error)}`);
+      try {
+        const message = asBridgeMessage(JSON.parse(rawDataText(raw)));
+        if (!message) return;
+        if (message.type === "execute") {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              id: message.id,
+              error:
+                "AGENT_WS_EXECUTION_RESTRICTED: use the authenticated HTTP fixed-read interface",
+              timestamp: Date.now(),
+            }),
+          );
+        } else if (message.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong", id: message.id, timestamp: Date.now() }));
         }
-      })();
+      } catch (error) {
+        logger(`[WS] Failed to process agent message: ${errorMessage(error)}`);
+      }
     });
 
     ws.on("close", () => {
@@ -762,15 +998,15 @@ export async function startBridgeServer(
     ].join("\n"),
   );
 
-  let closed = false;
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
-    for (const pending of pendingRequests.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error("bridge server closed"));
+    for (const entry of records.values()) {
+      if ("operation" in entry && entry.socket) detachRead(entry, "SERVER_CLOSED");
     }
     pendingRequests.clear();
+    records.clear();
+    archiveBytes = 0;
     for (const client of wss.clients) client.terminate();
     await new Promise<void>((resolve) => {
       wss.close(() => resolve());

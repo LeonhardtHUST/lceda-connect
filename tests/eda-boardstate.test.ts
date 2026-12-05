@@ -1,6 +1,8 @@
 import { expect, test } from "vite-plus/test";
 
 import {
+  BOARD_OBSERVE_JS,
+  BOARD_OBSERVE_READER_ID,
   BOARD_READ_JS_V2,
   BOARD_READ_JS_V2_SNAPSHOT,
   READOUT_TARGETS_TOKEN,
@@ -18,6 +20,7 @@ import {
   silkHash,
   snapshotKey,
 } from "../src/eda/boardState.ts";
+import { readBoardState } from "../src/eda/verbs.ts";
 
 // 冻结期望值来自源仓库 tests/test_board_reader_v2_designators.py（Python 3.13 复核）：
 //   details_hash=18b999a495e91a01 / drc_leaf_hash=a7fb6a8d5495f060 / snapshot_key=b4ba92f1564aecad。
@@ -66,6 +69,53 @@ function rawV2(options: {
   }
   return raw;
 }
+
+test("固定板面观察读取几何和网络，不执行 DRC 或冒充空 DRC", async () => {
+  const getAll = (data: unknown[]) => ({ getAll: async () => data });
+  const boardApi = {
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 3 }) },
+    pcb_PrimitiveLine: getAll([{}]),
+    pcb_PrimitiveVia: getAll([]),
+    pcb_PrimitiveComponent: getAll([{ designator: "R1", x: 2, y: 1, rotation: 0 }]),
+    pcb_PrimitivePour: getAll([]),
+    pcb_Net: { getAllNetsName: async () => ["GND"] },
+    pcb_PrimitiveString: getAll([]),
+  };
+  expect(BOARD_OBSERVE_JS).not.toContain("pcb_Drc");
+  // Execute only the fixed built-in read against local fixtures with no connected editor.
+  const observe = new Function("eda", `return (async () => {${BOARD_OBSERVE_JS}})();`) as (
+    api: typeof boardApi,
+  ) => Promise<Record<string, unknown>>;
+  const observation = await observe(boardApi);
+  expect(observation).toMatchObject({
+    reader_id: "BOARD_OBSERVE_JS@v1",
+    lines: 1,
+    comps: 1,
+    nets: ["GND"],
+    drc_leaves: null,
+    eda_groups: null,
+  });
+  expect(normalizeBoardState(observation, { readerId: BOARD_OBSERVE_READER_ID })).toMatchObject({
+    details_count: 1,
+    drc_available: false,
+    drc_leaf_count: null,
+    available: false,
+  });
+  const routed = await readBoardState({
+    routes: [{ channel: "cdp" }],
+    cdp: {
+      evalApi: async (body, selector) => {
+        expect(body).toBe(BOARD_OBSERVE_JS);
+        expect(selector?.docTypes).toEqual([3]);
+        return observation;
+      },
+    },
+  });
+  expect(routed).toMatchObject({
+    channel: "cdp",
+    state: { lines: 1, nets: ["GND"], drc_leaf_count: null, comparable: false },
+  });
+});
 
 test("canonicalJson 与 Python json.dumps 同形：键排序、浮点保留 .0、无空白", () => {
   expect(canonicalJson({ x: new PyFloat(3), y: new PyFloat(-2.25), i: 200 })).toBe(

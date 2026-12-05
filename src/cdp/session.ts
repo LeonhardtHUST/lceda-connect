@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { ToolError } from "../mcp/types.ts";
 import { CdpError } from "./errors.ts";
 import { DEFAULT_CDP_PORT, requireAllowedHost } from "./discover.ts";
@@ -29,7 +31,31 @@ interface CdpResponse {
   [key: string]: unknown;
 }
 
+/** A transport exception conveys only what is known about the local dispatch boundary. */
+export class CdpDispatchError extends CdpError {
+  readonly dispatch: "not_started" | "unknown";
+  readonly requestId: number;
+  readonly sessionEpoch: string;
+
+  constructor(
+    dispatch: "not_started" | "unknown",
+    requestId: number,
+    sessionEpoch: string,
+    cause: CdpError | ToolError,
+  ) {
+    super(cause.code, cause.message, {
+      cause,
+      details: { dispatch, requestId, sessionEpoch, retrySafe: false },
+    });
+    this.dispatch = dispatch;
+    this.requestId = requestId;
+    this.sessionEpoch = sessionEpoch;
+  }
+}
+
 export class CdpSession {
+  readonly sessionEpoch = randomUUID();
+  private inFlight = false;
   private readonly ws: WsClient;
   private readonly timeoutMs: number;
   private readonly signal: AbortSignal | undefined;
@@ -82,8 +108,12 @@ export class CdpSession {
     if (activeSignal?.aborted) throw new ToolError("CANCELLED", "CDP 请求已取消");
     if (this.closed) throw new CdpError("WS_CLOSED", "CDP 会话已关闭");
     if (this.failure) throw this.failure;
+    if (this.inFlight)
+      throw new CdpError("CDP_SESSION_BUSY", "A CDP session only permits one outstanding call");
     const id = this.nextId;
     this.nextId += 1;
+    let mayHaveSent = false;
+    this.inFlight = true;
     const timer = setTimeout(() => {
       this.failure = new CdpError(
         "CDP_TIMEOUT",
@@ -97,7 +127,9 @@ export class CdpSession {
     activeSignal?.addEventListener("abort", onAbort, { once: true });
     try {
       if (activeSignal?.aborted) throw new ToolError("CANCELLED", "CDP 请求已取消");
-      this.ws.sendText(JSON.stringify({ id, method, params }));
+      this.ws.sendText(JSON.stringify({ id, method, params }), () => {
+        mayHaveSent = true;
+      });
       for (;;) {
         const message = parseResponse(await this.ws.recvText(activeSignal));
         if (message.id !== id) continue;
@@ -108,15 +140,27 @@ export class CdpSession {
             { details: message.error },
           );
         }
-        return (message.result ?? {}) as T;
+        if (!Object.hasOwn(message, "result"))
+          throw new CdpError("CDP_PROTOCOL", "CDP response is missing result");
+        return message.result as T;
       }
     } catch (error) {
-      if (activeSignal?.aborted) throw new ToolError("CANCELLED", "CDP 请求已取消");
-      if (this.failure) throw this.failure;
-      if (error instanceof CdpError || error instanceof ToolError) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      throw new CdpError("CDP_PROTOCOL", `CDP 传输失败：${message}`, { cause: error });
+      const cause = activeSignal?.aborted
+        ? new ToolError("CANCELLED", "CDP 请求已取消")
+        : (this.failure ??
+          (error instanceof CdpError || error instanceof ToolError
+            ? error
+            : new CdpError("CDP_PROTOCOL", "CDP transport failed", { cause: error })));
+      // A typed CDP remote error is correlated, but doesn't establish editor write quiescence.
+      if (cause.code === "CDP_ERROR") throw cause;
+      throw new CdpDispatchError(
+        mayHaveSent ? "unknown" : "not_started",
+        id,
+        this.sessionEpoch,
+        cause,
+      );
     } finally {
+      this.inFlight = false;
       clearTimeout(timer);
       activeSignal?.removeEventListener("abort", onAbort);
     }
@@ -137,10 +181,12 @@ function parseResponse(raw: string): CdpResponse {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (error) {
-    throw new CdpError("CDP_PROTOCOL", `CDP 返回的不是 JSON：${raw.slice(0, 120)}`, {
-      cause: error,
-    });
+  } catch {
+    // SyntaxError and a raw-frame preview can both contain the response payload.
+    throw new CdpError(
+      "CDP_PROTOCOL",
+      `CDP 返回的不是 JSON（${Buffer.byteLength(raw, "utf8")} 字节）`,
+    );
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new CdpError("CDP_PROTOCOL", "CDP 返回的 JSON 不是对象");

@@ -7,7 +7,7 @@ import { eprj3Tools } from "../eprj3/mcpTools.ts";
 import { formatTools } from "../format/mcpTools.ts";
 import { simTools } from "../sim/mcpTools.ts";
 import { coreTools } from "./coreTools.ts";
-import type { ToolDef } from "./types.ts";
+import type { RegistryExclusion, ToolDef, ToolRegistrySnapshot } from "./types.ts";
 
 export type ToolsetSelection = string | readonly string[];
 
@@ -110,6 +110,36 @@ export function toolsForEnv(
 ): ToolDef[] {
   const apiNames = new Set(availableApiDocsTools(env).map((tool) => tool.name));
   return allTools(selection).filter((tool) => tool.toolset !== "api" || apiNames.has(tool.name));
+}
+
+/** Compare the effective service registry with the installed catalog, without changing toolsets. */
+export function describeToolRegistry(
+  registered: readonly ToolDef[],
+  env: NodeJS.ProcessEnv,
+  selection?: ToolsetSelection,
+  customRegistry = false,
+): ToolRegistrySnapshot {
+  const known = new Map(allTools().map((tool) => [tool.name, tool]));
+  for (const tool of registered) known.set(tool.name, tool);
+  const registeredNames = new Set(registered.map((tool) => tool.name));
+  const selectedNames = new Set(
+    (customRegistry ? [] : allTools(selection)).map((tool) => tool.name),
+  );
+  const availableNames = new Set(
+    (customRegistry ? [] : toolsForEnv(env, selection)).map((tool) => tool.name),
+  );
+  const excluded: Record<string, RegistryExclusion> = Object.create(null);
+  for (const name of known.keys()) {
+    if (registeredNames.has(name)) continue;
+    excluded[name] = customRegistry
+      ? "unknown"
+      : !selectedNames.has(name)
+        ? "disabled_by_toolset"
+        : !availableNames.has(name)
+          ? "missing_dependency"
+          : "unknown";
+  }
+  return { registered: [...registered], known: [...known.values()], excluded, customRegistry };
 }
 
 /** 将工具列表汇总为 lceda_info 可展示的 toolset 信息。 */

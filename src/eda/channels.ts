@@ -3,7 +3,12 @@ import {
   discover as discoverBridge,
   type BridgeEndpoint,
 } from "../bridge/client.ts";
-import { BRIDGE_LISTEN_HOST, BRIDGE_PORT_END, BRIDGE_PORT_START } from "../bridge/protocol.ts";
+import {
+  BRIDGE_LISTEN_HOST,
+  BRIDGE_PORT_END,
+  BRIDGE_PORT_START,
+  bridgeAdvertisesPinnedReads,
+} from "../bridge/protocol.ts";
 import {
   DEFAULT_CDP_HOST,
   DEFAULT_CDP_PORT,
@@ -146,6 +151,15 @@ export function bridgeCheckFromEndpoint(
   }
   const windows = Number(endpoint.health.edaWindowCount ?? 0);
   const base = { id: "bridge-probe", port: endpoint.port, windows };
+  if (!bridgeAdvertisesPinnedReads(endpoint.health)) {
+    return {
+      ...base,
+      status: "partial",
+      reason_code: "bridge_read_protocol_unsupported",
+      detail: `${host}:${endpoint.port} 服务在跑，但未声明支持目标绑定读取`,
+      hint: "请使用支持实例与窗口会话绑定的 Bridge；不要降级执行协议。",
+    };
+  }
   if (endpoint.health.edaConnected) {
     return {
       ...base,

@@ -1,12 +1,9 @@
 import { z } from "zod";
 
-import {
-  ToolError,
-  defineTool,
-  requireConfirm,
-  type ToolContext,
-  type ToolDef,
-} from "../mcp/types.ts";
+import { WRITE_RESTRICTION, isFixedEditorRead } from "../bridge/protocol.ts";
+import { redactDeep } from "../cdp/redact.ts";
+import { boardStateView, routingDiagnosticView } from "./readView.ts";
+import { ToolError, defineTool, type ToolContext, type ToolDef } from "../mcp/types.ts";
 import { capabilitySummary, lookupCapability } from "./capabilities.ts";
 import { liveStrategy } from "../core/environment.ts";
 import { checkEnvironment } from "./channels.ts";
@@ -24,15 +21,14 @@ import {
 /**
  * 编辑器动词层的 MCP 工具。
  *
- * 两条通道都从本机回环地址接入：bridge（官方扩展 API）优先，CDP（桌面调试协议）
- * 兜底。所有结论都来自回读：读板看 docType 与计数，DRC 看叶子指纹与双探针，
- * 自动布线看布线前后的线数。写操作没有 confirm 时只返回预演信息。
+ * 固定读取优先使用 Bridge；只有尚未绑定目标且确认未派发的发现失败才可换路。
+ * 保留旧工具名称及输入字段，但当前不放行编辑器写入。
  */
 
 function fail(error: unknown): never {
   if (error instanceof ToolError) throw error;
   if (error instanceof EdaVerbError) {
-    throw new ToolError(error.code, error.message, error.details);
+    throw new ToolError(error.code, error.message, routingDiagnosticView(error.details));
   }
   const code = (error as { code?: unknown } | null)?.code;
   const details = (error as { details?: unknown } | null)?.details;
@@ -74,7 +70,7 @@ const MATCH_FIELD = z
 const WINDOW_FIELD = z
   .string()
   .optional()
-  .describe("bridge 目标窗口 id；省略时按文档类型自动挑（PCB 动词）或用当前激活窗口");
+  .describe("bridge 目标窗口 id；省略时要求唯一合格候选，不以活动窗口消歧");
 
 const TIMEOUT_FIELD = z
   .number()
@@ -123,7 +119,7 @@ export const edaDocInfoTool = defineTool({
     "读取当前编辑器文档的类型与 uuid（只读）：走 dmt_SelectControl.getCurrentDocumentInfo()，" +
     "documentType 映射为 pcb(3) / schematic(1) / project(5) / pcb-2d-preview(12) / pcb-3d-preview(15)。" +
     "先确认文档类型再读板：停在原理图页调用读板类工具会得到「八计数全 0 且无报错」的假读数，" +
-    "本工具就是用来避免这个假 0 的。bridge 优先，失败换 CDP；换路记录在 attempts 里。",
+    "Bridge 优先；尚未绑定目标且明确未派发时才允许改用 CDP。选定目标后不会因失败换路，尝试记录在 attempts。",
   input: {
     match: MATCH_FIELD,
     windowId: WINDOW_FIELD,
@@ -135,7 +131,7 @@ export const edaDocInfoTool = defineTool({
       const result = await docInfo(execContext(args, ctx));
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         doc_type: result.doc_type,
         doc_type_name: result.doc_type_name,
         uuid: result.uuid,
@@ -149,12 +145,10 @@ export const edaDocInfoTool = defineTool({
 export const edaReadBoardTool = defineTool({
   name: "eda_read_board",
   description:
-    "读 PCB 板面状态（只读）：八个图元计数、网络表、DRC 叶子（去重前）、元件明细与丝印，" +
-    "归一化成 state 后只输出哈希与件数，不输出逐件坐标/位号明文。" +
-    "成败只认回读：计数、网络名、DRC 叶子来自同一次读数，返回 available / comparable 与 reasons 供判断。" +
-    "硬前置：当前文档必须是 PCB(3)。停在原理图页读板会得到假的全 0（八计数全 0 且无报错），" +
-    "所以非 PCB 文档直接报 BOARD_NOT_PCB，不会把 0 当结果返回。" +
-    "同样用 drc_dup_removed 与 drc_count_mismatch 判断 DRC 是否重复上报或计数不符。",
+    "观察 PCB 板面：回读几何计数、网络、元件与丝印，不执行 DRC、不产生 DRC 标记。" +
+    "元件与丝印只返回哈希与件数，不返回逐件坐标或位号。DRC 为空表示未采集，不代表 0 项错误；" +
+    "整板覆盖或比较结果以 available / comparable 和 reasons 为准。非 PCB 文档直接拒绝。" +
+    "如指定 outDir，还会写入本地证据文件。",
   input: {
     match: MATCH_FIELD,
     windowId: WINDOW_FIELD,
@@ -177,9 +171,9 @@ export const edaReadBoardTool = defineTool({
       await ctx.progress(3, 3, "PCB 板面状态读取完成");
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         raw_doc_type: result.raw_doc_type,
-        state: result.state,
+        state: boardStateView(result.state),
         evidence: result.evidence?.folder ?? null,
       };
     } catch (error) {
@@ -190,11 +184,10 @@ export const edaReadBoardTool = defineTool({
 
 export const edaRunDrcTool = defineTool({
   name: "eda_run_drc",
+  executionAvailability: "disabled",
   description:
-    "在 PCB 上跑一次 DRC（只读，不改板）：调用 pcb_Drc.check(false, true, true)，返回按类别分组的统计，" +
-    "并对展平叶子做 D10 去重（身份四元组精确分组，坐标只在组内容差聚类）与指纹。" +
-    "成败只认回读：readback.probe_complete=false 或 count_mismatch=true 时读数不可信，不要报「DRC 通过」；" +
-    "drc_dup_removed 是主探针，只说明重复条数，不代表错误消失。DRC 一次要数秒，超时默认放宽到 180 秒；可能在编辑器里留下 DRC 标记。",
+    "兼容入口，当前无法运行 PCB DRC：检查可能留下编辑器标记，缺少受信任的执行和恢复能力。" +
+    "如只需观察几何、网络与丝印，用 eda_read_board；该读数不包含 DRC，不能当作 DRC 通过。",
   input: {
     match: MATCH_FIELD,
     windowId: WINDOW_FIELD,
@@ -216,7 +209,7 @@ export const edaRunDrcTool = defineTool({
       });
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         total: result.total,
         categories: result.categories,
         drc: result.drc,
@@ -236,11 +229,9 @@ export const edaRunDrcTool = defineTool({
 export const edaBoardDigestTool = defineTool({
   name: "eda_board_digest",
   description:
-    "读 PCB 并计算指纹（只读）：details_hash、designator_set_hash、silk_hash、drc_leaf_hash 与 snapshot_key。" +
-    "算法与源实现一致：sha256(salt + canonical(sorted(...)))[:16]。" +
-    "跨版本（reader_id 不一致）或探针不全时 judge=unjudgeable，既不判通过也不判失败。" +
-    "给 baseline（另一份读数 JSON 或上一次的 snapshot_key）时比较两份读数：只有可比且主键相等才是 pass，" +
-    "否则 fail 或 unjudgeable；比较前请确认两次都停在同一个 PCB 文档。",
+    "读取 PCB 的元件和丝印等指纹，不执行 DRC。" +
+    "当前缺少 DRC 探针，整板指纹比较为 unjudgeable；不是通过，也不是失败。" +
+    "基线格式兼容原有读数 JSON 或 snapshot_key。如指定 outDir，还会写入本地证据文件。",
   input: {
     match: MATCH_FIELD,
     windowId: WINDOW_FIELD,
@@ -267,7 +258,7 @@ export const edaBoardDigestTool = defineTool({
       });
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         digest: result.digest,
         comparison: result.comparison,
         evidence: result.evidence?.folder ?? null,
@@ -280,16 +271,16 @@ export const edaBoardDigestTool = defineTool({
 
 export const edaRouteNetsTool = defineTool({
   name: "eda_route_nets",
+  executionAvailability: "preview_only",
   description:
-    "对指定网络集合做自动布线（写操作，默认不执行）。对象：nets 参数列出的网络；" +
-    "影响：pcb_Document.autoRouting({RoutingNets}) 会新增线段与过孔，已布通的网络可能被重排；" +
-    "回滚：没有整体撤销 API，写前另存工程或确认撤销历史足够回退。" +
-    "不带 confirm 时只返回对象/影响/回滚与调用提示，不改任何数据。" +
-    "成败只认回读：布线前后各读一次 pcb_PrimitiveLine 数量，after 必须大于 before 才算成功；" +
-    "线数没增加说明网络已布通、或当前文档不是 PCB / 处于历史预览态导致写入被静默忽略。",
+    "兼容入口：可预览指定网络的自动布线影响，不会写入。" +
+    "当前缺少受信任的目标绑定执行与恢复，confirm: true 也不能启用自动布线。",
   input: {
     nets: z.array(z.string().min(1)).min(1).describe('要布线的网络名列表，如 ["GND", "VCC"]'),
-    confirm: z.boolean().optional().describe("写操作确认；不带时只返回预演信息"),
+    confirm: z
+      .boolean()
+      .optional()
+      .describe("仅为兼容保留；省略时返回预览，设为 true 也不能执行自动布线。"),
     match: MATCH_FIELD,
     windowId: WINDOW_FIELD,
     timeoutMs: TIMEOUT_FIELD,
@@ -304,8 +295,20 @@ export const edaRouteNetsTool = defineTool({
   handler: async (args, ctx) => {
     try {
       const nets = args.nets.map((item) => item.trim()).filter((item) => item !== "");
-      await ctx.progress(0, 3, "读取布线前状态");
-      requireConfirm(args.confirm, routeNetsPreview(nets));
+      if (args.confirm !== true) {
+        throw new ToolError(
+          "CONFIRM_REQUIRED",
+          "当前仅支持预览；confirm: true 也不能执行自动布线。",
+          {
+            preview: {
+              ...routeNetsPreview(nets),
+              impact: "仅列出指定网络；未派发布线、未修改 PCB，也未回读布线结果。",
+              rollback: "本次没有写入，无需回滚。",
+              confirm_hint: "不要以 confirm: true 重试；该字段不能启用自动布线。",
+            },
+          },
+        );
+      }
       const result = await routeNets(execContext(args, ctx), {
         nets,
         confirm: true,
@@ -315,7 +318,7 @@ export const edaRouteNetsTool = defineTool({
       await ctx.progress(3, 3, "自动布线与回读完成");
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         nets: result.nets,
         before: result.before,
         after: result.after,
@@ -336,18 +339,13 @@ export const edaRouteNetsTool = defineTool({
 
 export const edaEvalApiTool = defineTool({
   name: "eda_eval_api",
+  executionAvailability: "restricted",
   description:
-    "逃生口：在编辑器扩展上下文里执行任意 JS（默认不执行）。code 是 async 函数体，" +
-    "可用 eda.* 接口并用 return 交出结果；需要 await 每个 Promise。" +
-    "这是写操作：可能创建、修改或删除图元，影响无法事先界定，也没有统一回滚；" +
-    "先取得用户明确同意，再以 confirm: true 调用。只读需求优先用 eda_read_board / eda_doc_info。" +
-    "bridge 通道直接执行；CDP 通道注入 eda = globalThis._EXTAPI_ROOT_ 后执行，换路记录在 attempts。",
+    "兼容入口，只接受与内置脚本完全匹配的固定读取；confirm 不会放开任意 JS。" +
+    "常规调用请使用 eda_read_board 或 eda_doc_info；如指定 outDir，还会写入本地证据文件。",
   input: {
-    code: z
-      .string()
-      .min(1)
-      .describe("async 函数体，如 `return await eda.dmt_SelectControl.getCurrentDocumentInfo();`"),
-    confirm: z.boolean().optional().describe("写操作确认；不带时只返回预演信息"),
+    code: z.string().min(1).describe("内置受审计脚本的完整固定源码"),
+    confirm: z.boolean().optional().describe("固定读取兼容确认；不改变权限"),
     outDir: OUT_DIR_FIELD,
     timeoutMs: TIMEOUT_FIELD,
   },
@@ -359,12 +357,12 @@ export const edaEvalApiTool = defineTool({
   },
   handler: async (args, ctx) => {
     try {
-      requireConfirm(args.confirm, {
-        verb: "eval_api",
-        code_preview: args.code.length > 500 ? `${args.code.slice(0, 500)}…` : args.code,
-        impact: "执行任意 JS，可能创建、修改或删除图元；代码由调用方负责。",
-        rollback: "代码副作用没有统一回滚；写前另存工程或用撤销历史。",
-      });
+      if (!isFixedEditorRead(args.code)) {
+        throw new ToolError("TRANSPORT_WRITE_RESTRICTED", WRITE_RESTRICTION);
+      }
+      if (args.confirm !== true) {
+        throw new ToolError("CONFIRM_REQUIRED", "固定只读脚本的兼容入口需要 confirm: true。");
+      }
       const result = await evalApi(execContext(args, ctx), {
         code: args.code,
         confirm: true,
@@ -374,7 +372,7 @@ export const edaEvalApiTool = defineTool({
       });
       return {
         channel: result.channel,
-        attempts: result.attempts,
+        attempts: redactDeep(result.attempts),
         value: result.value,
         evidence: result.evidence?.folder ?? null,
       };

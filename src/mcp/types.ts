@@ -3,6 +3,17 @@ import type { z } from "zod";
 
 import type { AppConfig } from "../core/config.ts";
 
+export type RegistryExclusion = "disabled_by_toolset" | "missing_dependency" | "unknown";
+
+/** Snapshot of service registration. It does not assert host-side exposure or loading. */
+export interface ToolRegistrySnapshot {
+  registered: readonly ToolDef[];
+  known: readonly ToolDef[];
+  excluded: Readonly<Record<string, RegistryExclusion>>;
+  /** Built-in descriptions do not apply to arbitrary injected implementations. */
+  customRegistry?: boolean;
+}
+
 /** 工具运行时拿到的上下文。CLI 与 MCP 共用同一份配置加载逻辑。 */
 export interface ToolContext {
   cfg: AppConfig;
@@ -19,6 +30,8 @@ export interface ToolContext {
   toolNames?: readonly string[];
   /** 当前服务实例的 toolset → 工具名映射。 */
   toolsets?: Readonly<Record<string, readonly string[]>>;
+  /** Service-side availability input. Absent when called directly outside a server. */
+  registrySnapshot?: ToolRegistrySnapshot;
 }
 
 /** 旧版直接调用 ToolDef.run 时可传入的上下文，新增字段均有默认值。 */
@@ -35,6 +48,9 @@ export function normalizeToolContext(ctx: ToolContextInput): ToolContext {
     resolveWritePath: ctx.resolveWritePath ?? (async (p: string) => path.resolve(p)),
   };
 }
+
+/** Service-side constraint, distinct from schema registration, Host loading and authorization. */
+export type ExecutionAvailability = "restricted" | "preview_only" | "disabled";
 
 export interface ToolAnnotations {
   title?: string;
@@ -58,6 +74,7 @@ export interface ToolDef {
   /** Bounded plain-object result shape; >64 KiB returns RESULT_TOO_LARGE + resource_link. */
   output?: z.ZodRawShape;
   annotations?: ToolAnnotations;
+  executionAvailability?: ExecutionAvailability;
   platforms?: readonly NodeJS.Platform[];
   toolset?: string;
   run: (args: Record<string, unknown>, ctx: ToolContextInput) => Promise<unknown>;
@@ -71,6 +88,7 @@ export function defineTool<S extends z.ZodRawShape>(def: {
   /** Bounded plain-object result shape; >64 KiB returns RESULT_TOO_LARGE + resource_link. */
   output?: z.ZodRawShape;
   annotations?: ToolAnnotations;
+  executionAvailability?: ExecutionAvailability;
   platforms?: readonly NodeJS.Platform[];
   toolset?: string;
   handler: (args: z.infer<z.ZodObject<S>>, ctx: ToolContext) => unknown;
@@ -81,6 +99,9 @@ export function defineTool<S extends z.ZodRawShape>(def: {
     input: def.input,
     output: def.output,
     annotations: def.annotations,
+    ...(def.executionAvailability === undefined
+      ? {}
+      : { executionAvailability: def.executionAvailability }),
     platforms: def.platforms,
     toolset: def.toolset,
     run: async (args, ctx) =>
@@ -119,4 +140,45 @@ export class ToolError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+interface ToolErrorReference {
+  readonly path: readonly string[];
+  readonly value: string;
+}
+
+const stableReferences = new WeakMap<ToolError, readonly ToolErrorReference[]>();
+
+/** Mark only stable references already verified by a local producer. Wire data cannot set this metadata. */
+export function withToolErrorReferences(
+  error: ToolError,
+  references: readonly ToolErrorReference[],
+): ToolError {
+  const accepted = references
+    .slice(0, 16)
+    .filter(
+      ({ path, value }) =>
+        path.length > 0 &&
+        path.length <= 8 &&
+        path.every((part) => /^[A-Za-z0-9_]{1,64}$/u.test(part)) &&
+        /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(value),
+    );
+  stableReferences.set(
+    error,
+    Object.freeze(
+      accepted.map(({ path, value }) =>
+        Object.freeze({
+          path: Object.freeze([...path]),
+          value,
+        }),
+      ),
+    ),
+  );
+  return error;
+}
+
+export function readToolErrorReferences(
+  error: ToolError,
+): readonly ToolErrorReference[] | undefined {
+  return stableReferences.get(error);
 }

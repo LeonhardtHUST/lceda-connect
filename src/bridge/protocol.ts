@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+
+import { BOARD_OBSERVE_JS, DOC_LIST_JS, DOC_PROBE_JS, NET_NAMES_JS } from "../eda/payloads.ts";
+
 /**
  * EasyEDA AI Bridge 的协议常量与消息形状。
  *
@@ -20,6 +24,7 @@ export const BRIDGE_HEALTH_PATH = "/health";
 export const BRIDGE_WINDOWS_PATH = "/eda-windows";
 export const BRIDGE_SELECT_WINDOW_PATH = "/eda-windows/select";
 export const BRIDGE_EXECUTE_PATH = "/execute";
+export const BRIDGE_STATUS_PATH = "/operation-status";
 
 /** 单条 HTTP 请求体上限（4 MiB）。 */
 export const BRIDGE_MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -112,18 +117,31 @@ export interface BridgeHealthResponse {
   activeWindowId: string | null;
   pendingRequests: number;
   timestamp: number;
+  serverInstanceId?: string;
+  documentWriteCapability?: "restricted";
+}
+
+/** Health advertisement only; actual use still requires matching instance and window epoch. */
+export function bridgeAdvertisesPinnedReads(health: BridgeHealthResponse): boolean {
+  return (
+    typeof health.serverInstanceId === "string" &&
+    /^[A-Za-z0-9_-]{1,128}$/u.test(health.serverInstanceId) &&
+    health.documentWriteCapability === "restricted"
+  );
 }
 
 export interface BridgeWindowInfo {
   windowId: string;
   connected: boolean;
   active: boolean;
+  sessionEpoch?: string;
 }
 
 export interface BridgeWindowsResponse {
   windows: BridgeWindowInfo[];
   activeWindowId: string | null;
   count: number;
+  serverInstanceId?: string;
 }
 
 /** `POST /execute` 的响应体：成功带 result，失败带 error。 */
@@ -132,6 +150,10 @@ export interface BridgeExecuteResponse {
   result?: unknown;
   windowId?: string;
   error?: string;
+  errorCode?: string;
+  operation?: OperationRecord;
+  candidates?: string[];
+  dispatch?: "not_started";
 }
 
 export interface BridgeSelectWindowResponse {
@@ -154,4 +176,296 @@ export function rawDataText(raw: unknown): string {
   if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
   if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");
   return String(raw);
+}
+
+/** Legacy editors have neither write admission/identity enforcement nor trusted quiescence. */
+export const WRITE_RESTRICTION =
+  "Transport does not provide an authenticated document-bound executor and durable write recovery; writes are disabled.";
+
+// Exact, locally maintained scripts only. Never trust a caller's readOnly flag, heuristic, or confirm.
+export function isFixedEditorRead(code: string): boolean {
+  // BOARD_READ_JS_V2 and its snapshot variant invoke DRC and must stay out of this gate.
+  return (
+    code === DOC_PROBE_JS ||
+    code === DOC_LIST_JS ||
+    code === NET_NAMES_JS ||
+    code === BOARD_OBSERVE_JS
+  );
+}
+
+export interface TransportTargetRef {
+  channel: "bridge" | "cdp";
+  serverInstanceId: string;
+  sessionEpoch: string;
+  transportTargetId: string;
+  documentUuid?: string;
+  documentType?: number;
+}
+
+export interface TargetRef extends TransportTargetRef {
+  projectUuid: string;
+  documentUuid: string;
+  documentType: number;
+  boardUuid?: string;
+  expectedRevision?: string;
+}
+
+export type ExecutionState =
+  | "not_started"
+  | "running"
+  | "unknown"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface OperationRecord {
+  operationId: string;
+  operationKind: string;
+  normalizedArgsHash: string;
+  target: TransportTargetRef | TargetRef | null;
+  deadlineAt: number;
+  execution: ExecutionState;
+  retrySafe: boolean;
+  /** A bridge legacy socket correlation is not a trusted write receipt. */
+  receiptTrust?: "legacy_socket" | "cdp_transport" | "authenticated_executor";
+  recovery?: readonly ("status" | "readback" | "wait")[];
+  errorCode?: string;
+  settledAt?: number;
+}
+
+export const OPERATION_DETAIL_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_OPERATION_BUDGET_MS = 600_000;
+export const OPERATION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The same bounds apply at registration, dispatch and status decoding. */
+export function isBridgeReference(value: unknown, maxLength: number): value is string {
+  if (typeof value !== "string" || value.length > maxLength || value.trim() === "") return false;
+  for (let index = 0; index < value.length; index++) {
+    const rune = value.charCodeAt(index);
+    if (rune < 32 || rune === 127 || rune === 0x2028 || rune === 0x2029) return false;
+  }
+  return true;
+}
+
+export function argsHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export function makeDeadline(timeoutMs: number): { signal: AbortSignal; remaining: () => number } {
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_OPERATION_BUDGET_MS) {
+    throw new RangeError(`timeoutMs must be an integer between 1 and ${MAX_OPERATION_BUDGET_MS}`);
+  }
+  const end = performance.now() + timeoutMs;
+  return {
+    signal: AbortSignal.timeout(timeoutMs),
+    remaining: () => Math.max(0, Math.ceil(end - performance.now())),
+  };
+}
+
+export function documentLeaseKey(target: TargetRef): string {
+  if (
+    !target.projectUuid ||
+    !target.documentUuid ||
+    !target.sessionEpoch ||
+    !target.serverInstanceId ||
+    !target.transportTargetId ||
+    !Number.isInteger(target.documentType) ||
+    target.documentType <= 0 ||
+    (target.documentType === 3 && !target.boardUuid)
+  ) {
+    throw new Error("TARGET_IDENTITY_INSUFFICIENT");
+  }
+  // Do not allow a differing board binding, new channel, or new epoch to partition one document's lease.
+  return JSON.stringify([target.projectUuid, target.documentUuid]);
+}
+
+export function sameTransportTarget(a: TransportTargetRef, b: TransportTargetRef): boolean {
+  return (
+    a.channel === b.channel &&
+    a.serverInstanceId === b.serverInstanceId &&
+    a.sessionEpoch === b.sessionEpoch &&
+    a.transportTargetId === b.transportTargetId
+  );
+}
+
+export interface WriteBinding {
+  operationId: string;
+  operationKind: string;
+  normalizedArgsHash: string;
+  target: TargetRef;
+  /** Local policy identity of the executor, not a caller or payload assertion. */
+  executorOrigin: string;
+}
+
+export function sameBinding(a: WriteBinding, b: WriteBinding): boolean {
+  return (
+    a.operationId === b.operationId &&
+    a.operationKind === b.operationKind &&
+    a.normalizedArgsHash === b.normalizedArgsHash &&
+    a.executorOrigin === b.executorOrigin &&
+    sameTransportTarget(a.target, b.target) &&
+    a.target.projectUuid === b.target.projectUuid &&
+    a.target.documentUuid === b.target.documentUuid &&
+    a.target.documentType === b.target.documentType &&
+    a.target.boardUuid === b.target.boardUuid &&
+    a.target.expectedRevision === b.target.expectedRevision
+  );
+}
+
+export interface WriteJournalEntry {
+  binding: WriteBinding;
+  /** Null denotes a durable tombstone, never an executable ID. */
+  record: OperationRecord | null;
+}
+
+export class OperationStateError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.code = code;
+  }
+}
+
+/**
+ * Pure write-journal transitions. A trusted executor must commit each returned snapshot in an
+ * atomic durable transaction before dispatch or reporting status, sharing one journal across
+ * channels. No shipped legacy transport is registered as such an executor.
+ */
+export function admitWrite(
+  entries: readonly WriteJournalEntry[] | null,
+  binding: WriteBinding,
+  deadlineAt: number,
+  now: number,
+): WriteJournalEntry[] {
+  if (!entries) throw new OperationStateError("OPERATION_STATUS_UNAVAILABLE");
+  if (
+    !OPERATION_ID_RE.test(binding.operationId) ||
+    !binding.operationKind ||
+    !/^[a-f0-9]{64}$/.test(binding.normalizedArgsHash) ||
+    !binding.executorOrigin
+  ) {
+    throw new OperationStateError("OPERATION_BINDING_INVALID");
+  }
+  const key = documentLeaseKey(binding.target);
+  const prior = entries.find((entry) => entry.binding.operationId === binding.operationId);
+  if (prior) {
+    if (!sameBinding(prior.binding, binding))
+      throw new OperationStateError("OPERATION_BINDING_CONFLICT");
+    throw new OperationStateError(
+      prior.record ? "OPERATION_ALREADY_RECORDED" : "OPERATION_EXPIRED",
+    );
+  }
+  if (
+    entries.some(
+      ({ binding: other, record }) =>
+        (record?.execution === "unknown" || record?.execution === "running") &&
+        documentLeaseKey(other.target) === key,
+    )
+  ) {
+    throw new OperationStateError("DOCUMENT_WRITE_LEASE_HELD");
+  }
+  if (!Number.isFinite(deadlineAt) || deadlineAt <= now)
+    throw new OperationStateError("DEADLINE_EXCEEDED");
+  const frozen = structuredClone(binding);
+  return [
+    ...entries,
+    {
+      binding: frozen,
+      record: {
+        operationId: frozen.operationId,
+        operationKind: frozen.operationKind,
+        normalizedArgsHash: frozen.normalizedArgsHash,
+        target: { ...frozen.target },
+        deadlineAt,
+        execution: "running", // reservation itself is dispatch-uncertain after a crash
+        retrySafe: false,
+        recovery: ["status", "readback", "wait"],
+      },
+    },
+  ];
+}
+
+export function getWriteStatus(
+  entries: readonly WriteJournalEntry[] | null,
+  id: string,
+): OperationRecord {
+  if (!entries) throw new OperationStateError("OPERATION_STATUS_UNAVAILABLE");
+  const entry = entries.find(({ binding }) => binding.operationId === id);
+  if (!entry) throw new OperationStateError("OPERATION_NOT_FOUND");
+  if (!entry.record) throw new OperationStateError("OPERATION_EXPIRED");
+  return structuredClone(entry.record);
+}
+
+export function markWriteUncertain(
+  entries: readonly WriteJournalEntry[],
+  id?: string,
+): WriteJournalEntry[] {
+  return entries.map((entry) =>
+    entry.record?.execution === "running" && (id === undefined || entry.binding.operationId === id)
+      ? { ...entry, record: { ...entry.record, execution: "unknown" } }
+      : entry,
+  );
+}
+
+export function compactWriteJournal(
+  entries: readonly WriteJournalEntry[],
+  now: number,
+): WriteJournalEntry[] {
+  return entries.map((entry) =>
+    entry.record?.settledAt !== undefined && now - entry.record.settledAt >= OPERATION_DETAIL_TTL_MS
+      ? { ...entry, record: null }
+      : entry,
+  );
+}
+
+/** Call after transport authentication; the origin argument must come from that transport. */
+export function settleWrite(
+  entries: readonly WriteJournalEntry[],
+  receipt: {
+    binding: WriteBinding;
+    execution: "completed" | "failed" | "cancelled";
+    quiescent: boolean;
+  },
+  authenticatedOrigin: string,
+  now: number,
+  diagnostic?: (reason: "UNMATCHED_RECEIPT" | "CONTRADICTORY_RECEIPT") => void,
+): WriteJournalEntry[] {
+  const matching = entries.find(
+    (entry) => entry.binding.operationId === receipt.binding.operationId,
+  );
+  if (
+    !matching ||
+    authenticatedOrigin !== matching.binding.executorOrigin ||
+    !sameBinding(matching.binding, receipt.binding)
+  ) {
+    diagnostic?.("UNMATCHED_RECEIPT");
+    return [...entries];
+  }
+  if (matching.record?.settledAt !== undefined) {
+    if (matching.record.execution !== receipt.execution) diagnostic?.("CONTRADICTORY_RECEIPT");
+    return [...entries];
+  }
+  return entries.map((entry) => {
+    if (
+      !entry.record ||
+      receipt.quiescent !== true ||
+      !["completed", "failed", "cancelled"].includes(receipt.execution) ||
+      !Number.isFinite(now) ||
+      authenticatedOrigin !== entry.binding.executorOrigin ||
+      !sameBinding(entry.binding, receipt.binding) ||
+      (entry.record.execution !== "running" && entry.record.execution !== "unknown")
+    )
+      return entry;
+    return {
+      ...entry,
+      record: {
+        ...entry.record,
+        execution: receipt.execution,
+        receiptTrust: "authenticated_executor",
+        settledAt: now,
+        recovery: undefined,
+      },
+    };
+  });
 }

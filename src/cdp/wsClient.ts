@@ -251,8 +251,8 @@ export class WsClient {
   }
 
   /** 发一条文本消息（客户端帧，必掩码）。 */
-  sendText(text: string): void {
-    this.sendFrame(WS_OPCODE.text, Buffer.from(text, "utf8"));
+  sendText(text: string, beforeDispatch?: () => void): void {
+    this.sendFrame(WS_OPCODE.text, Buffer.from(text, "utf8"), beforeDispatch);
   }
 
   /** 等一条完整文本消息；断连/关闭时 reject。 */
@@ -409,12 +409,15 @@ export class WsClient {
     }
   }
 
-  private sendFrame(opcode: number, payload: Buffer): void {
+  private sendFrame(opcode: number, payload: Buffer, beforeDispatch?: () => void): void {
     if (this.failure) throw this.failure;
     if (this.closed || !this.socket.writable) {
       throw new CdpError("WS_CLOSED", "WebSocket 已关闭，无法发送消息");
     }
-    this.socket.write(encodeWsFrame(opcode, payload, { mask: true }));
+    const frame = encodeWsFrame(opcode, payload, { mask: true });
+    // A socket write, even one that throws or returns false, does not prove non-delivery.
+    beforeDispatch?.();
+    this.socket.write(frame);
   }
 
   private fail(error: Error): void {

@@ -1,3 +1,5 @@
+import { redact } from "./redact.ts";
+
 /**
  * CDP 客户端的领域错误。
  *
@@ -35,9 +37,9 @@ export function asCdpError(error: unknown, fallbackCode = "CDP_ERROR"): CdpError
   });
 }
 
-/** 只截取错误文本的前 N 个字符，避免把整页 DOM 或堆栈塞进错误串。 */
+/** 脱敏后才截取诊断，避免原始秘密被剪成脱敏器无法识别的片段。 */
 export function clipText(value: unknown, limit = 200): string {
-  const text = coerceText(value);
+  const text = redact(coerceText(value));
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 

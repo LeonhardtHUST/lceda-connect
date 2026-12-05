@@ -12,7 +12,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-import { ToolError } from "./types.ts";
+import { REDACTED, redact, redactDeep } from "../cdp/redact.ts";
+import { ToolError, readToolErrorReferences } from "./types.ts";
 
 /** 单个工具结果文本的上限。超出时完整落盘并返回资源 URI。 */
 export const MAX_RESULT_BYTES = 64 * 1024;
@@ -199,10 +200,30 @@ export function okResult(
 }
 
 export function errorResult(error: unknown, options: ResultOptions = {}): CallToolResultShape {
+  const wrap = (diagnostic: Record<string, unknown>) => {
+    const result = okResult(diagnostic, MAX_RESULT_BYTES, options);
+    // structuredContent on a schema-bearing tool is the advertised success shape.
+    // Diagnostics may remain structured only on legacy tools without a declared shape.
+    if (options.outputSchema) delete result.structuredContent;
+    return { ...result, isError: true };
+  };
   if (error instanceof ToolError) {
-    const payload: Record<string, unknown> = { error: error.code, message: error.message };
-    if (error.details !== undefined) payload.details = error.details;
-    return { ...okResult(payload, MAX_RESULT_BYTES, options), isError: true };
+    // Project the diagnostic before previewing or saving it, even when a domain adapter
+    // supplied a ToolError directly. A code is a bounded discriminator, not display text.
+    const code = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/u.test(error.code) ? error.code : "TOOL_ERROR";
+    const payload: Record<string, unknown> = { error: code, message: redact(error.message) };
+    if (error.details !== undefined) {
+      try {
+        const refs = readToolErrorReferences(error);
+        const stable =
+          refs && new Map(refs.map(({ path, value }) => [JSON.stringify(path), value]));
+        payload.details = redactDeep(error.details, stable);
+      } catch {
+        // Non-data details must not bypass the sanitized error boundary.
+        payload.details = REDACTED;
+      }
+    }
+    return wrap(payload);
   }
   const message = error instanceof Error ? error.message : String(error);
   // 子进程 / fetch 被 MCP 请求的 signal 取消时抛 AbortError，统一报 CANCELLED，不当成内部错误。
@@ -210,10 +231,7 @@ export function errorResult(error: unknown, options: ResultOptions = {}): CallTo
     error instanceof Error &&
     (error.name === "AbortError" || (error as { code?: unknown }).code === "CANCELLED")
   ) {
-    return {
-      ...okResult({ error: "CANCELLED", message: "请求已取消" }, MAX_RESULT_BYTES, options),
-      isError: true,
-    };
+    return wrap({ error: "CANCELLED", message: "请求已取消" });
   }
-  return { ...okResult({ error: "INTERNAL", message }, MAX_RESULT_BYTES, options), isError: true };
+  return wrap({ error: "INTERNAL", message: redact(message) });
 }

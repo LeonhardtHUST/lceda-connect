@@ -167,12 +167,14 @@ claude mcp add --scope project --transport stdio lceda -- npx -y lceda-connect m
 
 MCP 客户端推荐 `"command": "npx", "args": ["-y", "lceda-connect", "mcp"]`；全局安装后可改成 `"command": "lceda-connect", "args": ["mcp"]`，或使用快捷入口 `lceda-mcp`。工具清单用 `npx -y lceda-connect mcp tools`。接口约定：
 
-- 写操作（在编辑器里执行代码、自动布线、建工程、调用外部脚本）默认不执行，要传 `confirm: true`。`cdp_eval` 只放行能确认为只读的表达式（如 `getX` / `listX` 一类查询调用和普通 DOM 读取），其余都要 `confirm: true`；旧参数 `allowSideEffects` 作为弃用别名保留。
-- 返回对象的工具同时给出 `structuredContent`。
+- CDP 的 CLI 与 MCP 发现/目标列表不公开调试 WebSocket 地址；发现结果中的 `profile` 是短标签，不是磁盘路径。目标列表不完整时明确报错，不把它当成空列表；CDP 探测不跟随 HTTP 重定向。EDA 经 CDP 固定读取时，如果读取前后的文档标识不同，或无法核实后一次读数，就不返回该样本；样本已发出、且因本地取消而无法核实结果或身份回读时，操作保持 `unknown`，不重派。Bridge 的文档绑定读取也区分已核实的文档变化与身份查取失败：后者不返回样本，也不作为目标已切换的证据。前后两次一致不是编辑器事务保证。
+- `cdp_eval` 和 `cdp-client eval` 只接受显式 `ui` 上下文中的 `document.readyState` 或 `document.visibilityState`。其他编辑器查询请用专用读取工具；旧 `confirm`、`allowSideEffects` 或 `--allow-side-effects` 不会开放任意求值。
+- `bridge_execute` 和 `eda_eval_api` 只允许内置固定读取。普通文档和板面查询用 `eda_doc_info`、`eda_read_board`，无需兼容确认。固定读取的当前文档或网络名称数据不合约定时报 `BAD_RESPONSE`，不当成空文档或空网络。经 Bridge 筛选板面目标时，相关非空文档即使类型不匹配，也必须提供有效类型和符合 Bridge 约束的 UUID；否则会在派发板面读取前停止。文档查询失败（`undefined`）不再视为空文档。文档公开 UUID 若不符合可显示的标识格式则整体脱敏；不影响内部目标绑定，请勿将脱敏值当作目标 ID。固定探针按源码精确匹配，需配套更新 MCP 进程与 Bridge 服务；不兼容时不会降级到旧探针或自动换通道。只有没有指定或绑定目标，且已完整核实没有可用 Bridge 窗口的派发前情形，固定读取才可能按路由改走 CDP；Bridge 探测不完整或鉴权被拒不算“没有窗口”。`eda_route_nets` 仍可预演但不派发布线，`eda_run_drc` 当前不可用。其他工具的 `confirm` 按各自契约处理，不是权限来源。
+- 返回对象的成功调用通常也提供 `structuredContent`。声明成功输出 schema 的工具用错误文本及可选资源链接报告失败，不把错误对象填进成功结构。
 - 单个结果超过 64 KiB 时，完整内容写到 `<LCEDA_CONNECT_HOME 或 ~/.lceda-connect>/results/`（保留最近 50 个），工具返回一份合法 JSON 摘要（含原始大小、预览和 `resultUri`）加一条 `resource_link`，用 `lceda://results/{id}` 读回完整内容。声明了输出 schema 的工具超限时报 `RESULT_TOO_LARGE`。大产物仍建议用 `outDir` 落盘。
 - 随包发布的 SKILL.md 与 references 以 `lceda://skills/{+path}` 资源模板提供，也可用 `skill_docs` 工具读取。
 - 写路径只允许在客户端声明的 roots、`LCEDA_ALLOWED_ROOTS` 和默认根（当前目录、系统临时目录、connect home）之内，越界报 `PATH_NOT_ALLOWED`。读路径不受限制。
-- 支持请求取消（报 `CANCELLED`）；`sim_run`、`eprj3_gates` 等长任务会发送进度通知。
+- 支持取消本地等待；这不证明已派发的编辑器操作停止。固定 Bridge 读取在派发前取消时不再派发；若交给传输后因取消而收不到可核实的原操作回执，则保持 `unknown`，不要重新派发或改用另一通道。此处没有提供通用的 MCP 操作状态接口。`sim_run`、`eprj3_gates` 等长任务会发送进度通知。
 - 传输模式：stdio（默认）、Streamable HTTP（`lceda-connect mcp http --host 127.0.0.1 --port 3939`，默认只绑回环）、WSL→Windows stdio（`lceda-connect mcp host`）。HTTP 支持 Bearer token、`/health` 与 `--stateless`；详见 [docs/transports.md](docs/transports.md)。
 - 工具集可裁剪：`lceda-connect mcp --toolsets offline,eda`，或设置 `LCEDA_TOOLSETS`。可选 `core` / `offline` / `live`，以及 `cdp`、`bridge`、`eda`、`api`、`format`、`epro2`、`eprj3`、`sim`；`core` 总是保留。
 
@@ -203,16 +205,16 @@ lceda-connect env --json     # 给脚本；含证据与 warnings
 
 ## 安全模型
 
-bridge 能在编辑器里执行任意 `eda.*` 代码，所以默认只信任本机上拿到 token 的调用方：
+Bridge 的读取入口只接受与内置脚本完全匹配的请求。多窗口时必须显式指定目标；连接令牌、切换活动窗口和兼容确认都不授予任意代码执行权限。
 
 - 只接受回环 Host（`127.0.0.1`、`localhost`、`[::1]`），其他 Host 返回 421。
 - agent 端（`/execute`、`/eda-windows`、`/eda-windows/select`，以及 `/eda` 以外的 WebSocket）带 `Origin` 的请求默认返回 403，浏览器页面因此不能直接调用。确需放行的来源写进 `LCEDA_BRIDGE_ALLOWED_ORIGINS`（逗号分隔）。`/eda` 是扩展端，允许无 Origin、本机地址、官方域名及桌面应用自定义协议，但拒绝 `Origin: null`（沙箱 iframe 和 data 页面可能使用它）。依赖 null Origin 的旧扩展需要调整连接方式，不能通过来源白名单解除此限制。
 - agent 端还要带请求头 `X-Lceda-Bridge-Token`（WebSocket 也可用 `?token=`），缺失或不对返回 401。服务启动时生成 token，写到 `LCEDA_BRIDGE_RUNTIME`（默认 `%LOCALAPPDATA%\lceda-bridge`）下的 `token-<端口>.txt`；也可以用 `LCEDA_BRIDGE_TOKEN` 指定。`/health` 不需要 token。
 - 本工具的 CLI 和 MCP 客户端会自动读取 token 文件；token 无效时报 `BRIDGE_UNAUTHORIZED`。
-- 旧的外部脚本（比如直接 POST `/execute` 的 Python）要么带上 token，要么在启动 bridge 的环境里设 `LCEDA_BRIDGE_AUTH=off` 关闭校验。关闭后仍保留 Host 与 Origin 检查。
-- 上限：请求体 4 MiB，`code` 1 MiB（超出返回 413），WebSocket 单帧 16 MiB，待决请求 64 个（满了返回 503）。
+- 直接调用 Bridge HTTP 的旧客户端也须遵守固定读取和目标绑定。通过 `/health` 发现实例后，读取要求选窗列表仍来自同一实例；即使端口和窗口名都没变，也不会自动改读替换实例。固定读取自动发现会检查整个配置范围。若有候选端口超时、返回异常或服务身份未确认，报 `BRIDGE_DISCOVERY_INCOMPLETE`，不视为没有 Bridge，也不自动换路。Agent WebSocket 保留握手及 ping/pong，不派发读取或执行请求。
+- 上限：请求体 4 MiB，`code` 1 MiB（超出返回 413），WebSocket 单帧 16 MiB，本地等待读取请求 64 个（满了返回 `BRIDGE_PENDING_LIMIT`，未派发）。
 - MCP 的写路径限制用于防误写，不是操作系统沙箱。`LCEDA_ALLOWED_ROOTS=*` 可关闭限制。任意代码执行、ngspice deck、生成器与 sidecar 仍以当前用户权限运行，只应执行可信内容；它们自己的文件访问不受 `outDir` 校验隔离。`confirm: true` 由调用方提供，也不代替客户端的人工审批。
-- 超限结果归档保存完整原文，不自动脱敏，可能含工程数据或凭据。POSIX 新目录/文件以 0700/0600 创建，Windows 继承用户目录 ACL；不要把运行态目录放在共享目录，敏感结果用完后自行清理。
+- 超限归档保存工具输出或错误投影后的完整内容；归档层不额外脱敏，仍可能含工程数据或凭据。POSIX 新目录/文件以 0700/0600 创建，Windows 继承用户目录 ACL；不要把运行态目录放在共享目录，敏感结果用完后自行清理。
 - 子进程超时或被取消时会清理整棵进程树，每路输出上限 8 MiB。Python 自动探测会跳过 `.bat` / `.cmd` 壳；显式指定批处理文件时，含 shell 元字符的参数会被拒绝。
 
 ## 命令行安装
