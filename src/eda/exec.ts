@@ -819,7 +819,6 @@ export class DefaultCdpChannel implements CdpChannel {
         });
         sessions.push(session);
         const probe = await evaluateExpression(session, fixedCdpExpression(DOC_PROBE_JS), signal, {
-          readOnly: true,
           requireOwnValue: true,
         });
         let info: ReturnType<typeof parseDocumentProbe>;
@@ -893,7 +892,6 @@ export class DefaultCdpChannel implements CdpChannel {
         if (signal.aborted || !deadline.remaining())
           throw refusal("NOT_STARTED", "not_started", "CDP deadline expired before dispatch");
         const result = await evaluateExpression(session, fixedCdpExpression(body), signal, {
-          readOnly: true,
           requireOwnValue: true,
         });
         sampled = true;
@@ -902,7 +900,6 @@ export class DefaultCdpChannel implements CdpChannel {
           body === DOC_PROBE_JS
             ? result
             : await evaluateExpression(session, fixedCdpExpression(DOC_PROBE_JS), signal, {
-                readOnly: true,
                 requireOwnValue: true,
               });
         const current = parseDocumentProbe(reread.value);
