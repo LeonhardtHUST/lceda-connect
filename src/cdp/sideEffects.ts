@@ -74,6 +74,23 @@ const ids = (args: unknown[]): boolean =>
       args[0].length <= 128 &&
       args[0].every((id: unknown) => boundedString(id))));
 
+// Documented optional filters of the getAll family (shipped API reference). Each position is a
+// scalar filter; JSON literals cannot express a JS `undefined` placeholder, so a later filter
+// requires the documented leading defaults to be supplied explicitly.
+const flag = (value: unknown): boolean => typeof value === "boolean";
+const layerId = (value: unknown): boolean =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const netName = (value: unknown): boolean => boundedString(value);
+const padType = (value: unknown): boolean => value === 0 || value === 1 || value === 2;
+
+function optionalFilters(
+  ...allowed: ReadonlyArray<(value: unknown) => boolean>
+): (args: unknown[]) => boolean {
+  return (args: unknown[]): boolean =>
+    args.length <= allowed.length &&
+    args.every((value: unknown, index: number) => allowed[index]!(value) === true);
+}
+
 interface ReadRule {
   readonly validate: (args: unknown[]) => boolean;
   readonly effects: EffectSpec;
@@ -98,11 +115,20 @@ export const AUDITED_API_READS: Readonly<Record<string, ReadRule>> = Object.free
   "sch_Net.getAllNets": readRule("()", noArgs),
   "sch_Net.getNet": readRule("(name: string)", oneString),
   "pcb_PrimitiveLine.get": readRule("(id: string | string[])", ids),
-  "pcb_PrimitiveLine.getAll": readRule("()", noArgs),
+  "pcb_PrimitiveLine.getAll": readRule(
+    "(net?: string, layer?: number, primitiveLock?: boolean)",
+    optionalFilters(netName, layerId, flag),
+  ),
   "pcb_PrimitiveComponent.get": readRule("(id: string | string[])", ids),
-  "pcb_PrimitiveComponent.getAll": readRule("()", noArgs),
+  "pcb_PrimitiveComponent.getAll": readRule(
+    "(layer?: number, primitiveLock?: boolean)",
+    optionalFilters(layerId, flag),
+  ),
   "pcb_PrimitivePad.get": readRule("(id: string | string[])", ids),
-  "pcb_PrimitivePad.getAll": readRule("()", noArgs),
+  "pcb_PrimitivePad.getAll": readRule(
+    "(layer?: number, net?: string, primitiveLock?: boolean, padType?: number)",
+    optionalFilters(layerId, netName, flag, padType),
+  ),
   "pcb_PrimitiveVia.get": readRule("(id: string | string[])", ids),
   "pcb_PrimitiveString.get": readRule("(id: string | string[])", ids),
   "sch_PrimitiveComponent.get": readRule("(id: string | string[])", ids),
